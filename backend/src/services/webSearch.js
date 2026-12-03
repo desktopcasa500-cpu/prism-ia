@@ -1,4 +1,6 @@
 import { lookup } from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 
 /** Real web search/fetch with keyed search providers plus a keyless public fallback. */
@@ -141,107 +143,149 @@ async function searchDuckDuckGo(query, count) {
 }
 
 function assertSafePublicHost(hostname) {
-  const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+  const host = String(hostname || '')
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.$/, '');
   if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
     throw Object.assign(new Error('URL privada ou local bloqueada.'), { code: 'PRIVATE_URL_BLOCKED' });
   }
-  const addresses = [];
-  if (net.isIP(host)) addresses.push(host);
-  if (!addresses.length) return lookup(host, { all: true }).then((records) => records.map((record) => record.address));
-  return Promise.resolve(addresses);
+  if (net.isIP(host)) return Promise.resolve([host]);
+  return lookup(host, { all: true, verbatim: true })
+    .then((records) => records.map((record) => record.address));
 }
 
-function isPrivateAddress(address) {
-  if (net.isIPv4(address)) {
-    const [a, b] = address.split('.').map(Number);
-    return a === 10
+export function isPrivateAddress(address) {
+  const value = String(address || '').toLowerCase().split('%')[0];
+
+  if (net.isIPv4(value)) {
+    const [a, b, c] = value.split('.').map(Number);
+    return a === 0
+      || a === 10
+      || (a === 100 && b >= 64 && b <= 127)
       || a === 127
       || (a === 169 && b === 254)
       || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 0 && c === 0)
+      || (a === 192 && b === 0 && c === 2)
+      || (a === 192 && b === 88 && c === 99)
       || (a === 192 && b === 168)
-      || a === 0;
+      || (a === 198 && (b === 18 || b === 19))
+      || (a === 198 && b === 51 && c === 100)
+      || (a === 203 && b === 0 && c === 113)
+      || a >= 224;
   }
-  if (net.isIPv6(address)) {
-    const normalized = address.toLowerCase();
-    return normalized === '::1'
-      || normalized === '::'
-      || normalized.startsWith('fc')
-      || normalized.startsWith('fd')
-      || normalized.startsWith('fe80:');
+
+  if (net.isIPv6(value)) {
+    const mapped = value.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) return isPrivateAddress(mapped[1]);
+
+    // Only globally-routable unicast IPv6 (2000::/3) is accepted.
+    const firstGroup = Number.parseInt(value.split(':')[0] || '0', 16);
+    if (!Number.isFinite(firstGroup) || firstGroup < 0x2000 || firstGroup > 0x3fff) return true;
+    const secondGroup = Number.parseInt(value.split(':')[1] || '0', 16);
+    if ((firstGroup === 0x2001 && (secondGroup <= 0x01ff || secondGroup === 0x0db8)) || firstGroup === 0x2002 || (firstGroup === 0x3fff && secondGroup <= 0x000f)) return true;
+    return false;
   }
+
   return true;
 }
 
-async function safeUrl(value) {
-  const parsed = new URL(String(value || '').trim());
-  if (!['http:', 'https:'].includes(parsed.protocol)) {
-    throw Object.assign(new Error('Somente URLs HTTP/HTTPS são permitidas.'), { code: 'INVALID_URL' });
-  }
-  if (parsed.username || parsed.password) {
-    throw Object.assign(new Error('URLs com credenciais embutidas são bloqueadas.'), { code: 'INVALID_URL' });
-  }
-  const addresses = await assertSafePublicHost(parsed.hostname);
-  if (addresses.some(isPrivateAddress)) {
-    throw Object.assign(new Error('URL privada ou de rede interna bloqueada.'), { code: 'PRIVATE_URL_BLOCKED' });
-  }
-  return parsed;
+function safeUrl(value) {
+  return (async () => {
+    const parsed = new URL(String(value || '').trim());
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      throw Object.assign(new Error('Somente URLs HTTP/HTTPS são permitidas.'), { code: 'INVALID_URL' });
+    }
+    if (parsed.username || parsed.password) {
+      throw Object.assign(new Error('URLs com credenciais embutidas são bloqueadas.'), { code: 'INVALID_URL' });
+    }
+    if (!parsed.hostname) {
+      throw Object.assign(new Error('Endereço da página inválido.'), { code: 'INVALID_URL' });
+    }
+    const addresses = await assertSafePublicHost(parsed.hostname);
+    if (!addresses.length || addresses.some(isPrivateAddress)) {
+      throw Object.assign(new Error('URL privada ou de rede interna bloqueada.'), { code: 'PRIVATE_URL_BLOCKED' });
+    }
+    return { parsed, addresses };
+  })();
 }
 
-async function readResponseBody(response) {
-  const reader = response.body?.getReader?.();
-  if (!reader) return String(await response.text()).slice(0, MAX_PAGE_BYTES);
+async function requestPinnedPage(parsed, address) {
+  const transport = parsed.protocol === 'https:' ? https : http;
+  const family = net.isIP(address);
+  return new Promise((resolve, reject) => {
+    const request = transport.request({
+      protocol: parsed.protocol,
+      hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
+      port: parsed.port || undefined,
+      method: 'GET',
+      path: `${parsed.pathname}${parsed.search}`,
+      servername: parsed.protocol === 'https:' && !net.isIP(parsed.hostname.replace(/^\[|\]$/g, ''))
+        ? parsed.hostname
+        : undefined,
+      agent: false,
+      lookup: (_hostname, options, callback) => {
+        if (options?.all) callback(null, [{ address, family }]);
+        else callback(null, address, family);
+      },
+      headers: {
+        Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+        'User-Agent': 'PrismIA/1.0 (+https://prism-ia.app)',
+      },
+    }, resolve);
+    request.setTimeout(FETCH_TIMEOUT, () => request.destroy(Object.assign(
+      new Error('Abertura da página excedeu o tempo limite.'),
+      { code: 'WEB_FETCH_TIMEOUT' },
+    )));
+    request.on('error', reject);
+    request.end();
+  });
+}
+
+async function readNodeResponseBody(response) {
   const chunks = [];
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
+  for await (const chunk of response) {
+    const buffer = Buffer.from(chunk);
+    total += buffer.byteLength;
     if (total > MAX_PAGE_BYTES) {
-      await reader.cancel().catch(() => {});
+      response.destroy();
       throw Object.assign(new Error('Página excede o limite de leitura.'), { code: 'PAGE_TOO_LARGE' });
     }
-    chunks.push(Buffer.from(value));
+    chunks.push(buffer);
   }
   return Buffer.concat(chunks).toString('utf8');
 }
-
 export async function fetchWebPage(value) {
-  let parsed = await safeUrl(value);
+  let destination = await safeUrl(value);
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT);
-    try {
-      const response = await fetch(parsed, {
-        redirect: 'manual',
-        headers: {
-          Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-          'User-Agent': 'PrismIA/1.0 (+https://prism-ia.app)',
-        },
-        signal: controller.signal,
-      });
-      if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get('location');
-        if (!location) throw new Error('Redirecionamento sem destino.');
-        parsed = await safeUrl(new URL(location, parsed).toString());
-        continue;
-      }
-      if (!response.ok) throw new Error(`A página retornou HTTP ${response.status}.`);
-      const raw = await readResponseBody(response);
-      const contentType = String(response.headers.get('content-type') || '');
-      const text = contentType.includes('text/html') ? stripHtml(raw) : raw.trim();
-      return {
-        url: parsed.toString(),
-        contentType,
-        text: text.slice(0, 120_000),
-      };
-    } catch (error) {
-      if (error?.name === 'AbortError') throw Object.assign(new Error('Abertura da página excedeu o tempo limite.'), { code: 'WEB_FETCH_TIMEOUT' });
-      throw error;
-    } finally { clearTimeout(timer); }
+    const response = await requestPinnedPage(destination.parsed, destination.addresses[0]);
+    const status = Number(response.statusCode || 0);
+
+    if (status >= 300 && status < 400) {
+      const location = response.headers.location;
+      response.resume();
+      if (!location) throw new Error('Redirecionamento sem destino.');
+      destination = await safeUrl(new URL(location, destination.parsed).toString());
+      continue;
+    }
+    if (status < 200 || status >= 300) {
+      response.resume();
+      throw new Error(`A página retornou HTTP ${status}.`);
+    }
+
+    const raw = await readNodeResponseBody(response);
+    const contentType = String(response.headers['content-type'] || '');
+    const text = contentType.includes('text/html') ? stripHtml(raw) : raw.trim();
+    return {
+      url: destination.parsed.toString(),
+      contentType,
+      text: text.slice(0, 120_000),
+    };
   }
   throw new Error('Redirecionamentos demais.');
 }
-
 export async function searchWeb(query, options = {}) {
   const clean = String(query || '').trim().slice(0, 400);
   if (!clean) throw new Error('Consulta de busca vazia.');

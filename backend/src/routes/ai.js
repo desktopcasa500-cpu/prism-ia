@@ -3,6 +3,7 @@ import { pool } from '../db/pool.js';
 import { requireAuth } from '../middleware/auth.js';
 import { getModelProfile, validateThinking, normalizeEffort } from '../services/modelRouter.js';
 import { runOrchestration } from '../services/orchestrator.js';
+import { cleanPath, isSensitiveProjectPath } from '../services/agentRuntime.js';
 import { MODEL_REQUIREMENTS, PLAN_FEATURES, normalizePlanRank, reserveUsage, releaseUsage, recordTokens } from '../services/usage.js';
 
 const router = Router();
@@ -23,8 +24,9 @@ function parseArtifacts(text) {
   const pattern = /<file\s+path=["']([^"']+)["']\s*>([\s\S]*?)<\/file>/gi;
   let match;
   while ((match = pattern.exec(String(text || ''))) !== null) {
-    const path = match[1].trim().replace(/^\/+/, '');
-    if (!path || path.includes('..') || path.length > 500) continue;
+    let path;
+    try { path = cleanPath(match[1]); } catch { continue; }
+    if (path.length > 500 || isSensitiveProjectPath(path)) continue;
     const content = match[2].replace(/^\n/, '').replace(/\n$/, '');
     const bytes = Buffer.byteLength(content, 'utf8');
     if (content.length > MAX_FILE_CONTENT || bytes > MAX_FILE_CONTENT) continue;
@@ -88,8 +90,9 @@ async function persistArtifacts(projectId, userId, artifacts, onArtifact) {
   return { filesChanged: changed, filesCreated: created };
 }
 function buildProjectPrompt(prompt, project, files, attachments = '') {
-  const fileContext = files.filter((file) => file.kind !== 'folder').map((file) => `FILE: ${file.path}\n${String(file.content || '').slice(0, 120_000)}`).join('\n\n').slice(-120_000);
-  return ['Você está operando dentro do Prism Codex sobre um projeto real.','Analise primeiro os arquivos fornecidos. Preserve o que já funciona e faça somente as alterações necessárias.','Quando precisar criar ou modificar arquivos, devolva cada arquivo completo usando exatamente <file path="CAMINHO">CONTEUDO</file>.','Não diga que executou comandos, testes, commits ou ferramentas se isso não ocorreu de fato.','Se não houver executor de terminal disponível, não simule execução.','Durante a execução, descreva apenas ações observáveis: arquivos lidos, criados, alterados, salvos e validações realizadas. Nunca revele raciocínio privado interno.',`Projeto: ${project.name} (${project.id})`,`Arquivos atuais:\n${fileContext || '(nenhum arquivo ainda)'}`,attachments ? `Arquivos anexados:\n${attachments}` : '',`Pedido do usuário:\n${prompt}`].filter(Boolean).join('\n\n');
+  const fileContext = files.filter((file) => file.kind !== 'folder' && !isSensitiveProjectPath(file.path)).map((file) => `FILE: ${file.path}\n${String(file.content || '').slice(0, 120_000)}`).join('\n\n').slice(-120_000);
+  return ['Você está operando dentro do Prism Codex sobre um projeto real.','Analise primeiro os arquivos fornecidos. Preserve o que já funciona e faça somente as alterações necessárias.','Quando precisar criar ou modificar arquivos, devolva cada arquivo completo usando exatamente <file path="CAMINHO">CONTEUDO</file>.','Não diga que executou comandos, testes, commits ou ferramentas se isso não ocorreu de fato.',
+    'Quando as ferramentas Prism estiverem disponíveis, use-as diretamente para ler e salvar arquivos, executar e validar o projeto. Use blocos <file> apenas quando não houver ferramenta de escrita disponível.','Se não houver executor de terminal disponível, não simule execução.','Durante a execução, descreva apenas ações observáveis: arquivos lidos, criados, alterados, salvos e validações realizadas. Nunca revele raciocínio privado interno.',`Projeto: ${project.name} (${project.id})`,`Arquivos atuais:\n${fileContext || '(nenhum arquivo ainda)'}`,attachments ? `Arquivos anexados:\n${attachments}` : '',`Pedido do usuário:\n${prompt}`].filter(Boolean).join('\n\n');
 }
 async function persistGenerationMessages(sessionId, userId, prompt, result, thinking, model, attachments = []) {
   const session = await validateSession(sessionId, userId); if (!session) return null;
@@ -111,7 +114,7 @@ async function executeGeneration({ model, thinking, requestedThinking = thinking
   onPhase?.({ phase:'planning', label:'Planejando', detail:'Definindo a implementação antes de editar' });
   onTrace?.({ action:'plan', detail:'Definindo quais arquivos precisam ser criados ou alterados' });
   const safeMcpIds = Array.isArray(mcpServerIds) ? mcpServerIds.map(String).filter(Boolean).slice(0,32) : [];
-  const result = await runOrchestration(agentPrompt,requestedThinking,{ ...getModelProfile(model), id:model },context,userId,{ mcpServerIds:safeMcpIds,onProgress,signal });
+  const result = await runOrchestration(agentPrompt,requestedThinking,{ ...getModelProfile(model), id:model },context,userId,{ projectId,mcpServerIds:safeMcpIds,onProgress,signal });
   if (result?.status === 'unavailable') return result;
   const artifacts = parseArtifacts(result.text);
   for (const artifact of artifacts) onTrace?.({ action:'edit', path:artifact.path, detail:`${workspace.files.some((file)=>file.path===artifact.path) ? 'Editando' : 'Criando'} ${artifact.path}` });

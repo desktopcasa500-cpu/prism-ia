@@ -20,6 +20,18 @@ const MAX_FILE_BYTES = 2_000_000;
 const MAX_TOTAL_BYTES = 100_000_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const isUuid = (value) => typeof value === 'string' && UUID.test(value);
+function isSensitiveBuildPath(value) {
+  const relative = String(value || '').split('\\').join('/').toLowerCase();
+  const basename = relative.split('/').pop() || '';
+  if (['.env.example', '.env.sample', '.env.template'].includes(basename)) return false;
+  return basename === '.env'
+    || basename === '.envrc'
+    || (basename.startsWith('.env.') && !basename.endsWith('.example'))
+    || ['.npmrc', '.netrc', '.pypirc', 'id_rsa', 'id_ed25519'].includes(basename)
+    || ['.pem', '.key', '.p12', '.pfx', '.jks'].some((ext) => basename.endsWith(ext))
+    || relative.split('/').some((part) => ['.ssh', '.aws', '.gnupg'].includes(part))
+    || ['.docker/config.json', '.config/gcloud/application_default_credentials.json'].includes(relative);
+}
 
 function signDownload(buildId, userId, expiresAt) {
   const payload = `${buildId}.${userId}.${expiresAt}`;
@@ -46,8 +58,9 @@ async function loadProject(projectId, userId) {
   const project = await pool.query('SELECT id,name FROM projects WHERE id=$1 AND user_id=$2', [projectId, userId]);
   if (!project.rows.length) throw Object.assign(new Error('Projeto não encontrado.'), { code: 'PROJECT_NOT_FOUND', status: 404 });
   const files = await pool.query("SELECT path,content,kind FROM project_files WHERE project_id=$1 AND user_id=$2 AND kind='file' ORDER BY path", [projectId, userId]);
-  if (!files.rows.length) throw Object.assign(new Error('O projeto não possui arquivos.'), { code: 'NO_PROJECT_FILES', status: 422 });
-  return { project: project.rows[0], files: files.rows };
+  const safeFiles = files.rows.filter((file) => !isSensitiveBuildPath(file.path));
+  if (!safeFiles.length) throw Object.assign(new Error('O projeto não possui arquivos compiláveis.'), { code: 'NO_PROJECT_FILES', status: 422 });
+  return { project: project.rows[0], files: safeFiles };
 }
 function targetOf(value) {
   const target = String(value || '').trim().toLowerCase();
@@ -86,6 +99,12 @@ router.post('/', async (req, res) => {
   if (!isUuid(projectId)) return res.status(400).json({ error: 'Identificador de projeto inválido.', code: 'INVALID_PROJECT_ID' });
   if (!target) return res.status(400).json({ error: 'Destino de compilação não suportado. Use "jar", "zip" ou "win32-x64".', code: 'TARGET_UNSUPPORTED' });
   try {
+    if ((process.env.NODE_ENV === 'production' || process.env.VERCEL === '1') && target !== 'zip') {
+      throw Object.assign(
+        new Error('Este formato precisa de um executor isolado. No momento, a produção permite exportar ZIP; builds Java/Windows serão habilitados quando o worker dedicado estiver pronto.'),
+        { code: 'ISOLATED_BUILD_REQUIRED', status: 503 },
+      );
+    }
     reservation = await reserveUsage(req.userId, `build:${target}`);
     if (!reservation.ok) return res.status(reservation.status || 429).json({ error: 'O limite de uso desta janela foi atingido.', code: reservation.code, usage: reservation.usage });
     const { project, files } = await loadProject(projectId, req.userId);

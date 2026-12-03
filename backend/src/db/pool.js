@@ -21,6 +21,20 @@ const database = firstEnv(
 const databaseEnv = database.name;
 const connectionString = database.value || null;
 
+export function enforceVerifiedTls(connection) {
+  if (!connection) return connection;
+  try {
+    const url = new URL(connection);
+    // Never let ssl=0 or sslmode=require disable certificate identity checks.
+    url.searchParams.delete('ssl');
+    url.searchParams.set('sslmode', 'verify-full');
+    url.searchParams.set('uselibpqcompat', 'true');
+    return url.toString();
+  } catch {
+    return connection;
+  }
+}
+
 const missingDatabaseError = () => {
   const error = new Error(
     'Banco de dados não configurado. Defina DATABASE_URL (preferencial) ou uma das variáveis PostgreSQL suportadas.',
@@ -64,8 +78,8 @@ export { databaseEnv, connectionString };
 
 export const pool = connectionString
   ? new Pool({
-      connectionString,
-      ssl: useSsl ? { rejectUnauthorized: false } : false,
+      connectionString: useSsl ? enforceVerifiedTls(connectionString) : connectionString,
+      ssl: useSsl ? true : false,
       max: poolMax,
       idleTimeoutMillis,
       connectionTimeoutMillis,

@@ -56,6 +56,7 @@ export function isSensitiveProjectPath(value) {
     || basename.endsWith('.pfx')
     || basename.endsWith('.jks')
     || basename === '.pypirc'
+    || basename === '.envrc'
     || relative.split('/').some((part) => part === '.ssh' || part === '.aws' || part === '.gnupg')
     || relative === '.docker/config.json'
     || relative === '.config/gcloud/application_default_credentials.json';
@@ -453,7 +454,21 @@ const EXECUTION_AGENT_TOOLS = [
 
 export function agentToolDefinitions({ workspaceAvailable = true } = {}) {
   if (!workspaceAvailable) return [];
-  return [...BASE_AGENT_TOOLS, ...EXECUTION_AGENT_TOOLS];
+  const executionTools = EXECUTION_AGENT_TOOLS.map((tool) => {
+    if (tool.modelName !== 'prism_build' || !requiresSandboxRuntime()) return tool;
+    return {
+      ...tool,
+      description: 'Compila projetos JavaScript em ambiente isolado ou exporta o projeto em ZIP. Builds Java/Windows aguardam o worker dedicado.',
+      inputSchema: {
+        ...tool.inputSchema,
+        properties: {
+          ...tool.inputSchema.properties,
+          target: { type: 'string', enum: ['js', 'zip'] },
+        },
+      },
+    };
+  });
+  return [...BASE_AGENT_TOOLS, ...executionTools];
 }
 
 export async function executeAgentTool(tool,args,workspace,execution=null){

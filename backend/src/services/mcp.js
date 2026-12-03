@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import { Agent, fetch as undiciFetch } from 'undici';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
@@ -61,28 +62,71 @@ async function assertSafeUrl(rawUrl) {
   if (!['https:', 'http:'].includes(url.protocol)) throw new Error('Endpoint MCP deve usar HTTP ou HTTPS');
   if (url.username || url.password) throw new Error('Credenciais não podem ficar embutidas na URL');
   if (url.protocol !== 'https:' && process.env.NODE_ENV === 'production') throw new Error('Endpoints MCP devem usar HTTPS em produção');
+
   const hostname = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (process.env.NODE_ENV === 'production' && !allowedMcpHost(hostname)) {
     throw new Error('Host MCP não autorizado neste ambiente.');
   }
-  const enforcePublicAddress = process.env.NODE_ENV === 'production' || process.env.MCP_ALLOW_PRIVATE_HOSTS !== 'true';
-  if (enforcePublicAddress) {
-    if (hostname === 'localhost' || hostname.endsWith('.localhost') || (net.isIP(hostname) && isPrivateAddress(hostname))) {
-      throw new Error('Endpoint MCP local ou privado bloqueado');
-    }
-    const addresses = await dns.lookup(hostname, { all: true, verbatim: true }).catch((error) => {
-      if (error?.code === 'ENOTFOUND' || error?.code === 'EAI_AGAIN') {
-        throw new Error('Não foi possível resolver o endpoint MCP');
-      }
-      throw error;
-    });
-    if (!addresses.length || addresses.some((entry) => isPrivateAddress(entry.address))) {
-      throw new Error('Endpoint MCP resolve para endereço privado ou reservado');
-    }
+
+  const addresses = net.isIP(hostname)
+    ? [{ address: hostname, family: net.isIP(hostname) }]
+    : await dns.lookup(hostname, { all: true, verbatim: true }).catch((error) => {
+        if (error?.code === 'ENOTFOUND' || error?.code === 'EAI_AGAIN') {
+          throw new Error('Não foi possível resolver o endpoint MCP');
+        }
+        throw error;
+      });
+
+  if (!addresses.length) throw new Error('O endpoint MCP não possui endereços de rede.');
+  const allowPrivateForDevelopment = process.env.NODE_ENV !== 'production'
+    && process.env.MCP_ALLOW_PRIVATE_HOSTS === 'true';
+  if (!allowPrivateForDevelopment && (
+    hostname === 'localhost'
+    || hostname.endsWith('.localhost')
+    || hostname.endsWith('.local')
+    || addresses.some((entry) => isPrivateAddress(entry.address))
+  )) {
+    throw new Error('Endpoint MCP local, privado ou reservado bloqueado');
   }
-  return url;
+  return { url, addresses };
 }
 
+function createPinnedMcpFetch({ url, addresses }) {
+  const expectedHostname = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const dispatcher = new Agent({
+    connect: {
+      lookup(hostname, options, callback) {
+        if (String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase() !== expectedHostname) {
+          callback(new Error('O transporte MCP tentou acessar outro host.'));
+          return;
+        }
+        if (options?.all) callback(null, addresses);
+        else callback(null, addresses[0].address, addresses[0].family);
+      },
+    },
+  });
+
+  const fetch = async (input, init = {}) => {
+    const requestUrl = input instanceof Request
+      ? new URL(input.url)
+      : input instanceof URL
+        ? input
+        : new URL(String(input));
+    if (requestUrl.origin !== url.origin) {
+      throw new Error('O transporte MCP tentou sair da origem autorizada.');
+    }
+    return undiciFetch(input, {
+      ...init,
+      dispatcher,
+      redirect: 'error',
+    });
+  };
+
+  return {
+    fetch,
+    close: () => dispatcher.close(),
+  };
+}
 function withTimeout(promise, ms = MCP_TIMEOUT) {
   let timer;
   const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Servidor MCP demorou demais para responder')), ms); });
@@ -107,7 +151,7 @@ function normalizeToolResult(result) {
   return { text: parts.join('\n').slice(0, MAX_TOOL_RESULT), isError: Boolean(result?.isError) };
 }
 
-function transportOptions(token) {
+function transportOptions(token, fetch) {
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
   return {
     authProvider: token ? { token: async () => token } : undefined,
@@ -115,32 +159,54 @@ function transportOptions(token) {
       headers,
       redirect: 'error',
     },
+    fetch,
+    redirectPolicy: 'same-origin',
   };
 }
 
 async function connectServer(server) {
-  const url = await assertSafeUrl(server.endpoint_url);
+  const safeEndpoint = await assertSafeUrl(server.endpoint_url);
   const token = decryptSecret(server.auth_token_encrypted);
-  const options = transportOptions(token);
+  const pinned = createPinnedMcpFetch(safeEndpoint);
+  const options = transportOptions(token, pinned.fetch);
   const client = new Client({ name: 'prism-ia', version: '1.3.0' });
+
   try {
-    const transport = new StreamableHTTPClientTransport(url, options);
+    const transport = new StreamableHTTPClientTransport(safeEndpoint.url, options);
     await withTimeout(client.connect(transport));
-    return { client, transport, transportName: 'streamable-http', serverName: server.name };
+    return {
+      client,
+      transport,
+      transportName: 'streamable-http',
+      serverName: server.name,
+      close: async () => {
+        await client.close().catch(() => {});
+        await pinned.close().catch(() => {});
+      },
+    };
   } catch (streamableError) {
     await client.close().catch(() => {});
     const fallbackClient = new Client({ name: 'prism-ia', version: '1.3.0' });
-    const fallbackTransport = new SSEClientTransport(url, options);
     try {
+      const fallbackTransport = new SSEClientTransport(safeEndpoint.url, options);
       await withTimeout(fallbackClient.connect(fallbackTransport));
-      return { client: fallbackClient, transport: fallbackTransport, transportName: 'sse', serverName: server.name };
+      return {
+        client: fallbackClient,
+        transport: fallbackTransport,
+        transportName: 'sse',
+        serverName: server.name,
+        close: async () => {
+          await fallbackClient.close().catch(() => {});
+          await pinned.close().catch(() => {});
+        },
+      };
     } catch (sseError) {
       await fallbackClient.close().catch(() => {});
+      await pinned.close().catch(() => {});
       throw new Error(`MCP indisponível: ${streamableError?.message || 'HTTP'}; fallback SSE: ${sseError?.message || 'falhou'}`.slice(0, 1000));
     }
   }
 }
-
 async function listAllTools(client) {
   const tools = [];
   let cursor;
@@ -158,7 +224,7 @@ export async function probeMcpServer(server) {
   try {
     const tools = await listAllTools(connection.client);
     return { ok: true, transport: connection.transportName, server: connection.serverName, tools: tools.map((tool) => ({ name: tool.name, description: tool.description || '', inputSchema: tool.inputSchema || { type: 'object' } })) };
-  } finally { await connection.client.close().catch(() => {}); }
+  } finally { await connection.close().catch(() => {}); }
 }
 
 function normalizeServerFilter(serverIds) {
@@ -198,7 +264,7 @@ export async function createMcpExecutionContext(userId, options = {}) {
   const toolResults = await Promise.all(results.map(async (entry) => {
     if (entry.status === 'rejected') return { server: null, error: entry.reason };
     try { return { ...entry.value, rawTools: await listAllTools(entry.value.connection.client) }; }
-    catch (error) { await entry.value.connection.client.close().catch(() => {}); return { ...entry.value, error }; }
+    catch (error) { await entry.value.connection.close().catch(() => {}); return { ...entry.value, error }; }
   }));
 
   const connections = [];
@@ -219,7 +285,7 @@ export async function createMcpExecutionContext(userId, options = {}) {
     return normalizeToolResult(result);
   }
 
-  async function close() { await Promise.allSettled(connections.map((connection) => connection.client.close())); }
+  async function close() { await Promise.allSettled(connections.map((connection) => connection.close())); }
 
   return { tools: [...registry.values()].map(({ client, ...tool }) => tool), execute, close, errors };
 }

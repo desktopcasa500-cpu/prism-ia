@@ -6,6 +6,7 @@ import { isPrivateAddress } from '../backend/src/services/webSearch.js';
 
 test('project paths stay inside the workspace', () => {
   assert.equal(cleanPath('src/components/App.jsx'), 'src/components/App.jsx');
+  assert.equal(cleanPath('./src/components/App.jsx'), 'src/components/App.jsx');
   assert.equal(cleanPath('.env'), '.env');
   assert.equal(cleanPath('.', { allowRoot: true }), '.');
 

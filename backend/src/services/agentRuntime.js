@@ -11,6 +11,7 @@ import { Sandbox } from '@vercel/sandbox';
 
 const MAX_FILES = 500;
 const MAX_FILE_BYTES = 2_000_000;
+const MAX_TOTAL_BYTES = 100_000_000;
 const MAX_OUTPUT = 24_000;
 const DEFAULT_TIMEOUT = 120_000;
 const MAX_TIMEOUT = 300_000;
@@ -78,14 +79,15 @@ async function createExecutionSandbox(files) {
 
 function safeName(value,fallback='prism-project'){return String(value||fallback).replace(/[^a-z0-9._-]+/gi,'-').replace(/^-+|-+$/g,'')||fallback;}
 export function cleanPath(value, { allowRoot = false } = {}) {
-  const raw = String(value || '').trim().replace(/\\/g, '/');
+  const raw = String(value || '').replace(/\\/g, '/');
   if (allowRoot && (!raw || raw === '.' || raw === './')) return '.';
   if (
     !raw
+    || raw !== raw.trim()
+    || /[\u0000-\u001f\u007f]/.test(raw)
     || raw.startsWith('/')
     || path.posix.isAbsolute(raw)
     || /^[a-zA-Z]:/.test(raw)
-    || raw.includes('\0')
     || raw.split('/').some((segment) => !segment || segment === '.' || segment === '..')
   ) {
     throw Object.assign(new Error('Caminho de arquivo inválido.'), { code: 'INVALID_PROJECT_PATH' });
@@ -126,7 +128,19 @@ async function loadProject(projectId,userId){
 async function writeFiles(root,files){
   if(!Array.isArray(files))throw Object.assign(new Error('Arquivos inválidos.'),{code:'FILES_INVALID'});
   if(files.length>MAX_FILES)throw Object.assign(new Error('O projeto excede o limite de arquivos.'),{code:'TOO_MANY_PROJECT_FILES'});
-  for(const file of files){const relative=cleanPath(file.path);const content=String(file.content||'');if(Buffer.byteLength(content,'utf8')>MAX_FILE_BYTES)throw Object.assign(new Error(`O arquivo ${relative} é grande demais.`),{code:'PROJECT_FILE_TOO_LARGE'});const target=path.join(root,relative);if(!target.startsWith(root+path.sep))throw Object.assign(new Error('Caminho fora do workspace.'),{code:'INVALID_PROJECT_PATH'});await fs.mkdir(path.dirname(target),{recursive:true});await fs.writeFile(target,content,'utf8');}
+  let totalBytes = 0;
+  for (const file of files) {
+    const relative = cleanPath(file.path);
+    const content = String(file.content || '');
+    const bytes = Buffer.byteLength(content, 'utf8');
+    if (bytes > MAX_FILE_BYTES) throw Object.assign(new Error(`O arquivo ${relative} é grande demais.`), { code: 'PROJECT_FILE_TOO_LARGE' });
+    totalBytes += bytes;
+    if (totalBytes > MAX_TOTAL_BYTES) throw Object.assign(new Error('O projeto excede o limite total de 100 MB.'), { code: 'PROJECT_TOO_LARGE' });
+    const target = path.join(root, relative);
+    if (!target.startsWith(root + path.sep)) throw Object.assign(new Error('Caminho fora do workspace.'), { code: 'INVALID_PROJECT_PATH' });
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, content, 'utf8');
+  }
 }
 
 async function upsertProjectFile(workspace,filePath,content){
@@ -183,7 +197,7 @@ async function syncSandboxToWorkspace(workspace) {
   }
 
   const remotePaths = [...new Set(listingText.split('\0')
-    .map((entry) => entry.replace(/^\.\//, '').trim())
+    .map((entry) => entry.replace(/^\.\//, ''))
     .filter(Boolean)
     .map((entry) => cleanPath(entry))
     .filter((entry) => !isSensitiveProjectPath(entry)))];
@@ -201,7 +215,7 @@ async function syncSandboxToWorkspace(workspace) {
       throw Object.assign(new Error(`O arquivo ${relative} excede o limite de 2 MB; a sincronização foi interrompida.`), { code: 'WORKSPACE_SYNC_INCOMPLETE', status: 422 });
     }
     totalBytes += buffer.byteLength;
-    if (totalBytes > MAX_FILES * MAX_FILE_BYTES) {
+    if (totalBytes > MAX_TOTAL_BYTES) {
       throw Object.assign(new Error('O workspace excedeu o limite total de sincronização.'), { code: 'PROJECT_TOO_LARGE', status: 422 });
     }
     const content = buffer.toString('utf8');

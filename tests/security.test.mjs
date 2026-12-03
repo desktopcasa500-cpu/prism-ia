@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { cleanPath, validateCommand } from '../backend/src/services/agentRuntime.js';
+import { cleanPath, isSensitiveProjectPath, validateCommand } from '../backend/src/services/agentRuntime.js';
 import { isPrivateAddress } from '../backend/src/services/webSearch.js';
 
 test('project paths stay inside the workspace', () => {
@@ -16,8 +16,19 @@ test('project paths stay inside the workspace', () => {
     'C:\\Windows\\win.ini',
     'src//App.jsx',
     'src/../App.jsx',
+    'src/ bad\nname.jsx',
+    'src/ App.jsx',
   ]) {
     assert.throws(() => cleanPath(candidate), { code: 'INVALID_PROJECT_PATH' });
+  }
+});
+
+test('credential files are excluded from AI and sandbox tools', () => {
+  for (const candidate of ['.env', '.env.production', 'config/.env.local', '.npmrc', '.netrc', 'id_rsa', 'keys/server.pem', 'certs/private.key', '.ssh/id_ed25519']) {
+    assert.equal(isSensitiveProjectPath(candidate), true, candidate);
+  }
+  for (const candidate of ['.env.example', '.env.sample', '.env.template', 'src/config.js', 'README.md']) {
+    assert.equal(isSensitiveProjectPath(candidate), false, candidate);
   }
 });
 

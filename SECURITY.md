@@ -10,9 +10,7 @@ For local development, commands run in the developer's own process environment. 
 
 ### Optional package downloads
 
-The default `PRISM_SANDBOX_NETWORK=deny-all` policy intentionally blocks package downloads and all other outbound connections from generated project code.
-
-Setting `PRISM_SANDBOX_NETWORK=packages` allows access to the public npm registry so the Codex can install dependencies. Use this only when package installation is required. It is a narrower policy than unrestricted internet access, but outbound access to any allowed host should still be treated as an exfiltration surface.
+The sandbox starts with `deny-all`. When a JavaScript project needs dependency installation, the optional `PRISM_SANDBOX_NETWORK=packages` setting temporarily opens only `registry.npmjs.org` for the `npm ci/install --ignore-scripts` step. The firewall is reset to `deny-all` before any project build script is executed. This is still an outbound access surface during dependency download, so leave the setting off unless package installation is required.
 
 The Prism IA web-research service runs separately from the user-code sandbox. The assistant can still search and open public web pages through that service.
 

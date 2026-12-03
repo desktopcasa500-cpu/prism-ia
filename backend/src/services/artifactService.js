@@ -14,13 +14,14 @@ const MAX_FILE_BYTES = 2_000_000;
 const MAX_ARCHIVE_BYTES = 100_000_000;
 
 function isSensitiveArchivePath(value) {
-  const relative = String(value || '').replace(/\\\\/g, '/').toLowerCase();
+  const relative = String(value || '').split('\\').join('/').toLowerCase();
   const basename = relative.split('/').pop() || '';
   if (['.env.example', '.env.sample', '.env.template'].includes(basename)) return false;
   return basename === '.env'
+    || basename === '.envrc'
     || (basename.startsWith('.env.') && !basename.endsWith('.example'))
     || ['.npmrc', '.netrc', '.pypirc', 'id_rsa', 'id_ed25519'].includes(basename)
-    || /\\.(?:pem|key|p12|pfx|jks)$/.test(basename)
+    || ['.pem', '.key', '.p12', '.pfx', '.jks'].some((ext) => basename.endsWith(ext))
     || relative.split('/').some((part) => ['.ssh', '.aws', '.gnupg'].includes(part))
     || ['.docker/config.json', '.config/gcloud/application_default_credentials.json'].includes(relative);
 }

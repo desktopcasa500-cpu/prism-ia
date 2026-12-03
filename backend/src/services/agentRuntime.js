@@ -94,7 +94,7 @@ export function cleanPath(value, { allowRoot = false } = {}) {
     || raw.startsWith('/')
     || path.posix.isAbsolute(raw)
     || /^[a-zA-Z]:/.test(raw)
-    || raw.split('/').some((segment) => !segment || segment !== segment.trim() || segment === '.' || segment === '..')
+    || raw.split('/').some((segment) => !segment || segment !== segment.trim() || segment === '.' || segment === '..' || segment.includes('"') || segment.includes("'"))
   ) {
     throw Object.assign(new Error('Caminho de arquivo inválido.'), { code: 'INVALID_PROJECT_PATH' });
   }

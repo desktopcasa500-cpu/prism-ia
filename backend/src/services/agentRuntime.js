@@ -195,7 +195,6 @@ async function syncSandboxToWorkspace(workspace) {
       '-print0',
     ],
     cwd: '/vercel/sandbox',
-    timeoutMs: 30_000,
   });
   const listingText = String(await listing.stdout());
   if (listing.exitCode !== 0) {
@@ -340,7 +339,6 @@ export async function runWorkspaceCommand({ workspace, command, cwd = '.', timeo
         cmd: executable,
         args: parts,
         cwd: requestedCwd === '.' ? '/vercel/sandbox' : path.posix.join('/vercel/sandbox', requestedCwd),
-        timeoutMs: limit,
       });
       const interruption = new Promise((_, reject) => {
         timer = setTimeout(() => {

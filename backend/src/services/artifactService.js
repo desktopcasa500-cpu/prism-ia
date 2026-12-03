@@ -13,6 +13,18 @@ const SKIP_DIRS = new Set(['node_modules','.git','.prism-classes']);
 const MAX_FILE_BYTES = 2_000_000;
 const MAX_ARCHIVE_BYTES = 100_000_000;
 
+function isSensitiveArchivePath(value) {
+  const relative = String(value || '').replace(/\\\\/g, '/').toLowerCase();
+  const basename = relative.split('/').pop() || '';
+  if (['.env.example', '.env.sample', '.env.template'].includes(basename)) return false;
+  return basename === '.env'
+    || (basename.startsWith('.env.') && !basename.endsWith('.example'))
+    || ['.npmrc', '.netrc', '.pypirc', 'id_rsa', 'id_ed25519'].includes(basename)
+    || /\\.(?:pem|key|p12|pfx|jks)$/.test(basename)
+    || relative.split('/').some((part) => ['.ssh', '.aws', '.gnupg'].includes(part))
+    || ['.docker/config.json', '.config/gcloud/application_default_credentials.json'].includes(relative);
+}
+
 function sign(buildId, userId, expiresAt) {
   const payload = `${buildId}.${userId}.${expiresAt}`;
   const secret = downloadSecretValue();
@@ -29,6 +41,10 @@ async function collectFiles(root, current = root, out = [], state = { totalBytes
     if (entry.isDirectory()) await collectFiles(root, absolute, out, state);
     else if (entry.isFile()) {
       const relative = path.relative(root, absolute).split(path.sep).join('/');
+      if (isSensitiveArchivePath(relative)) continue;
+      if (!relative || relative.startsWith('/') || relative.split('/').some((part) => !part || part === '.' || part === '..' || part !== part.trim()) || /[\\u0000-\\u001f\\u007f]/.test(relative)) {
+        throw Object.assign(new Error('Caminho de arquivo inválido no projeto.'), { code: 'INVALID_PROJECT_PATH' });
+      }
       const stat = await fs.stat(absolute);
       if (stat.size > MAX_FILE_BYTES) throw Object.assign(new Error(`O arquivo ${relative} é grande demais para ZIP.`), { code: 'PROJECT_FILE_TOO_LARGE' });
       state.totalBytes += stat.size;

@@ -123,33 +123,39 @@ async function readProjectFile(workspace,filePath){
 
 async function listProjectFiles(workspace){return workspace.files.map((file)=>({path:file.path,bytes:Buffer.byteLength(String(file.content||''),'utf8'),kind:file.kind||'file'}));}
 
+async function ensureExecutionSandbox(workspace) {
+  if (!workspace?.root || !Array.isArray(workspace.files)) {
+    throw Object.assign(new Error('Nenhum workspace de projeto está selecionado.'), { code: 'WORKSPACE_REQUIRED' });
+  }
+  if (workspace.sandbox) return workspace.sandbox;
+  if (process.env.NODE_ENV !== 'production') return null;
+
+  try {
+    workspace.sandbox = await createExecutionSandbox(workspace.files);
+    workspace.sandboxError = null;
+    return workspace.sandbox;
+  } catch (error) {
+    workspace.sandboxError = error;
+    console.error('Prism isolated workspace unavailable:', {
+      code: error?.code || 'SANDBOX_UNAVAILABLE',
+      message: String(error?.message || 'Sandbox indisponível').slice(0, 300),
+    });
+    throw Object.assign(
+      new Error('Execução bloqueada: o ambiente isolado não está disponível.'),
+      { code: 'AGENT_SANDBOX_REQUIRED', status: 503 },
+    );
+  }
+}
+
 export async function createAgentWorkspace({ projectId, userId } = {}) {
   if (!projectId || !userId) return null;
   const loaded = await loadProject(projectId, userId);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), `prism-agent-${crypto.randomUUID()}-`));
   await writeFiles(root, loaded.files);
 
-  let sandbox = null;
-  let sandboxError = null;
-  const requiresIsolation = process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
-  if (requiresIsolation) {
-    try {
-      sandbox = await createExecutionSandbox(loaded.files);
-    } catch (error) {
-      await sandbox?.stop().catch(() => {});
-      sandbox = null;
-      sandboxError = error;
-      console.error('Prism isolated workspace unavailable:', {
-        code: error?.code || 'SANDBOX_UNAVAILABLE',
-        message: String(error?.message || 'Sandbox indisponível').slice(0, 300),
-      });
-    }
-  }
-
   const workspace = {
     root,
-    sandbox,
-    sandboxError,
+    sandbox: null,
     projectId,
     userId,
     project: loaded.project,
@@ -274,20 +280,18 @@ const EXECUTION_AGENT_TOOLS = [
   {modelName:'prism_verify',serverId:'prism-agent',serverName:'Prism Agent Runtime',toolName:'verify_project',kind:'native',description:'Executa verificações apropriadas ao projeto em um ambiente isolado.',inputSchema:{type:'object',properties:{command:{type:'string'}}}},
 ];
 
-export function agentToolDefinitions({ sandboxReady = false } = {}) {
-  if (process.env.NODE_ENV === 'production') {
-    return sandboxReady ? [...BASE_AGENT_TOOLS, ...EXECUTION_AGENT_TOOLS] : BASE_AGENT_TOOLS;
-  }
+export function agentToolDefinitions({ workspaceAvailable = true } = {}) {
+  if (!workspaceAvailable) return [];
   return [...BASE_AGENT_TOOLS, ...EXECUTION_AGENT_TOOLS];
 }
 
 export async function executeAgentTool(tool,args,workspace,execution=null){
   const executionTool = new Set(['prism_exec','prism_build','prism_verify']);
-  if (process.env.NODE_ENV === 'production' && executionTool.has(tool) && !workspace?.sandbox) {
-    throw Object.assign(
-      new Error('Execução bloqueada: o ambiente isolado não está disponível.'),
-      { code: 'AGENT_SANDBOX_REQUIRED', status: 503 },
-    );
+  const requiresSandbox = tool === 'prism_exec'
+    || tool === 'prism_verify'
+    || (tool === 'prism_build' && String(args?.target || '') === 'js');
+  if (process.env.NODE_ENV === 'production' && executionTool.has(tool) && requiresSandbox) {
+    await ensureExecutionSandbox(workspace);
   }
 
   if(tool==='prism_read_file')return readProjectFile(workspace,args.path);

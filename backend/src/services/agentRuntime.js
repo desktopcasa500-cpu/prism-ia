@@ -39,6 +39,21 @@ function sandboxPackageNetworkPolicy() {
   return { allow: { 'registry.npmjs.org': [] } };
 }
 
+export function isSensitiveProjectPath(value) {
+  const relative = String(value || '').replace(/\\/g, '/').toLowerCase();
+  const basename = relative.split('/').pop() || '';
+  if (['.env.example', '.env.sample', '.env.template'].includes(basename)) return false;
+  return basename === '.env'
+    || (basename.startsWith('.env.') && !basename.endsWith('.example'))
+    || basename === '.npmrc'
+    || basename === '.netrc'
+    || basename === 'id_rsa'
+    || basename === 'id_ed25519'
+    || basename.endsWith('.pem')
+    || basename.endsWith('.key')
+    || relative.split('/').some((part) => part === '.ssh');
+}
+
 async function createExecutionSandbox(files) {
   const sandbox = await Sandbox.create({
     resources: { vcpus: 1 },
@@ -46,14 +61,19 @@ async function createExecutionSandbox(files) {
     persistent: false,
     networkPolicy: sandboxNetworkPolicy(),
   });
-  const sourceFiles = files
-    .filter((file) => file.kind !== 'folder')
-    .map((file) => ({
-      path: cleanPath(file.path),
-      content: Buffer.from(String(file.content || ''), 'utf8'),
-    }));
-  if (sourceFiles.length) await sandbox.writeFiles(sourceFiles);
-  return sandbox;
+  try {
+    const sourceFiles = files
+      .filter((file) => file.kind !== 'folder' && !isSensitiveProjectPath(file.path))
+      .map((file) => ({
+        path: cleanPath(file.path),
+        content: Buffer.from(String(file.content || ''), 'utf8'),
+      }));
+    if (sourceFiles.length) await sandbox.writeFiles(sourceFiles);
+    return sandbox;
+  } catch (error) {
+    await sandbox.stop().catch(() => {});
+    throw error;
+  }
 }
 
 function safeName(value,fallback='prism-project'){return String(value||fallback).replace(/[^a-z0-9._-]+/gi,'-').replace(/^-+|-+$/g,'')||fallback;}
@@ -109,46 +129,141 @@ async function writeFiles(root,files){
   for(const file of files){const relative=cleanPath(file.path);const content=String(file.content||'');if(Buffer.byteLength(content,'utf8')>MAX_FILE_BYTES)throw Object.assign(new Error(`O arquivo ${relative} é grande demais.`),{code:'PROJECT_FILE_TOO_LARGE'});const target=path.join(root,relative);if(!target.startsWith(root+path.sep))throw Object.assign(new Error('Caminho fora do workspace.'),{code:'INVALID_PROJECT_PATH'});await fs.mkdir(path.dirname(target),{recursive:true});await fs.writeFile(target,content,'utf8');}
 }
 
-async function upsertProjectFile(workspace, filePath, content){
-  const relative=cleanPath(filePath);const value=String(content||'');if(Buffer.byteLength(value,'utf8')>MAX_FILE_BYTES)throw Object.assign(new Error('Arquivo grande demais.'),{code:'PROJECT_FILE_TOO_LARGE'});
-  const target=path.join(workspace.root,relative);if(!target.startsWith(workspace.root+path.sep))throw Object.assign(new Error('Caminho fora do workspace.'),{code:'INVALID_PROJECT_PATH'});
+async function upsertProjectFile(workspace,filePath,content){
+  const relative=cleanPath(filePath);
+  if(isSensitiveProjectPath(relative))throw Object.assign(new Error('Arquivos de credenciais não podem ser lidos ou alterados pela IA.'),{code:'SENSITIVE_FILE_BLOCKED'});
+  const value=String(content||'');
+  if(Buffer.byteLength(value,'utf8')>MAX_FILE_BYTES)throw Object.assign(new Error('Arquivo grande demais.'),{code:'PROJECT_FILE_TOO_LARGE'});
+  const target=path.join(workspace.root,relative);
+  if(!target.startsWith(workspace.root+path.sep))throw Object.assign(new Error('Caminho fora do workspace.'),{code:'INVALID_PROJECT_PATH'});
   const existed=workspace.files.some((file)=>file.path===relative);
-  await fs.mkdir(path.dirname(target),{recursive:true});await fs.writeFile(target,value,'utf8');
-  if (workspace.sandbox) await workspace.sandbox.writeFiles([{ path: relative, content: Buffer.from(value, 'utf8') }]);
+  await fs.mkdir(path.dirname(target),{recursive:true});
+  await fs.writeFile(target,value,'utf8');
+  if(workspace.sandbox)await workspace.sandbox.writeFiles([{path:relative,content:Buffer.from(value,'utf8')}]);
   await pool.query(`INSERT INTO project_files(project_id,user_id,path,content,kind,updated_at) VALUES($1,$2,$3,$4,'file',now()) ON CONFLICT(project_id,path) DO UPDATE SET content=EXCLUDED.content,kind='file',updated_at=now()`,[workspace.projectId,workspace.userId,relative,value]);
-  workspace.files = [...workspace.files.filter((file)=>file.path!==relative),{path:relative,content:value,kind:'file'}].sort((a,b)=>a.path.localeCompare(b.path));
-  return {path:relative,bytes:Buffer.byteLength(value,'utf8'),created:!existed};
+  workspace.files=[...workspace.files.filter((file)=>file.path!==relative),{path:relative,content:value,kind:'file'}].sort((a,b)=>a.path.localeCompare(b.path));
+  return{path:relative,bytes:Buffer.byteLength(value,'utf8'),created:!existed};
 }
 
 async function readProjectFile(workspace,filePath){
-  const relative=cleanPath(filePath);const found=workspace.files.find((file)=>file.path===relative);if(found)return {path:relative,content:String(found.content||'')};
-  const row=await pool.query('SELECT path,content FROM project_files WHERE project_id=$1 AND user_id=$2 AND path=$3',[workspace.projectId,workspace.userId,relative]);if(!row.rows.length)throw Object.assign(new Error('Arquivo não encontrado.'),{code:'FILE_NOT_FOUND',status:404});return row.rows[0];
+  const relative=cleanPath(filePath);
+  if(isSensitiveProjectPath(relative))throw Object.assign(new Error('Arquivos de credenciais não podem ser lidos pela IA.'),{code:'SENSITIVE_FILE_BLOCKED',status:403});
+  const found=workspace.files.find((file)=>file.path===relative);
+  if(found)return{path:relative,content:String(found.content||'')};
+  const row=await pool.query('SELECT path,content FROM project_files WHERE project_id=$1 AND user_id=$2 AND path=$3',[workspace.projectId,workspace.userId,relative]);
+  if(!row.rows.length)throw Object.assign(new Error('Arquivo não encontrado.'),{code:'FILE_NOT_FOUND',status:404});
+  return row.rows[0];
 }
 
-async function listProjectFiles(workspace){return workspace.files.map((file)=>({path:file.path,bytes:Buffer.byteLength(String(file.content||''),'utf8'),kind:file.kind||'file'}));}
+async function listProjectFiles(workspace){
+  return workspace.files
+    .filter((file)=>!isSensitiveProjectPath(file.path))
+    .map((file)=>({path:file.path,bytes:Buffer.byteLength(String(file.content||''),'utf8'),kind:file.kind||'file'}));
+}
+
+async function syncSandboxToWorkspace(workspace) {
+  if (!workspace?.sandbox) return { synced: 0, removed: 0 };
+
+  const listing = await workspace.sandbox.runCommand({
+    cmd: 'find',
+    args: [
+      '.', '-type', 'f',
+      '-not', '-path', './node_modules/*',
+      '-not', '-path', './.git/*',
+      '-not', '-path', './.prism-classes/*',
+      '-not', '-path', './.prism-build-*/*',
+      '-print0',
+    ],
+    cwd: '/vercel/sandbox',
+    timeoutMs: 30_000,
+  });
+  const listingText = String(await listing.stdout());
+  if (listing.exitCode !== 0) {
+    throw Object.assign(new Error('Não foi possível listar os arquivos gerados no ambiente isolado.'), { code: 'WORKSPACE_SYNC_FAILED', status: 422 });
+  }
+
+  const remotePaths = [...new Set(listingText.split('\0')
+    .map((entry) => entry.replace(/^\.\//, '').trim())
+    .filter(Boolean)
+    .map((entry) => cleanPath(entry))
+    .filter((entry) => !isSensitiveProjectPath(entry)))];
+
+  if (remotePaths.length > MAX_FILES) {
+    throw Object.assign(new Error('O workspace excedeu o limite de arquivos; a sincronização foi interrompida.'), { code: 'TOO_MANY_PROJECT_FILES', status: 422 });
+  }
+
+  const files = [];
+  let totalBytes = 0;
+  for (const relative of remotePaths) {
+    const buffer = await workspace.sandbox.readFileToBuffer({ path: relative });
+    if (!buffer) continue;
+    if (buffer.byteLength > MAX_FILE_BYTES) {
+      throw Object.assign(new Error(`O arquivo ${relative} excede o limite de 2 MB; a sincronização foi interrompida.`), { code: 'WORKSPACE_SYNC_INCOMPLETE', status: 422 });
+    }
+    totalBytes += buffer.byteLength;
+    if (totalBytes > MAX_FILES * MAX_FILE_BYTES) {
+      throw Object.assign(new Error('O workspace excedeu o limite total de sincronização.'), { code: 'PROJECT_TOO_LARGE', status: 422 });
+    }
+    const content = buffer.toString('utf8');
+    const target = path.join(workspace.root, relative);
+    if (!target.startsWith(workspace.root + path.sep)) {
+      throw Object.assign(new Error('Caminho de arquivo inválido no ambiente isolado.'), { code: 'INVALID_PROJECT_PATH', status: 422 });
+    }
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, content, 'utf8');
+    files.push({ path: relative, content, kind: 'file' });
+  }
+
+  const preserved = workspace.files.filter((file) => isSensitiveProjectPath(file.path));
+  const remoteSet = new Set([...remotePaths, ...preserved.map((file) => file.path)]);
+  let removed = 0;
+  for (const file of workspace.files) {
+    if (remoteSet.has(file.path) || file.kind === 'folder') continue;
+    const target = path.join(workspace.root, file.path);
+    if (!target.startsWith(workspace.root + path.sep)) continue;
+    await fs.rm(target, { force: true }).catch(() => {});
+    removed += 1;
+  }
+
+  workspace.files = [...files, ...preserved]
+    .sort((a, b) => a.path.localeCompare(b.path));
+  return { synced: files.length, removed };
+}
+
+async function syncWorkspaceChanges(workspace) {
+  const isolated = await syncSandboxToWorkspace(workspace);
+  const persisted = await syncWorkspaceToProject(workspace);
+  return { ...persisted, isolated };
+}
 
 async function ensureExecutionSandbox(workspace) {
   if (!workspace?.root || !Array.isArray(workspace.files)) {
     throw Object.assign(new Error('Nenhum workspace de projeto está selecionado.'), { code: 'WORKSPACE_REQUIRED' });
   }
   if (workspace.sandbox) return workspace.sandbox;
+  if (workspace.sandboxPromise) return workspace.sandboxPromise;
   if (!requiresSandboxRuntime()) return null;
 
-  try {
-    workspace.sandbox = await createExecutionSandbox(workspace.files);
-    workspace.sandboxError = null;
-    return workspace.sandbox;
-  } catch (error) {
-    workspace.sandboxError = error;
-    console.error('Prism isolated workspace unavailable:', {
-      code: error?.code || 'SANDBOX_UNAVAILABLE',
-      message: String(error?.message || 'Sandbox indisponível').slice(0, 300),
-    });
-    throw Object.assign(
-      new Error('Execução bloqueada: o ambiente isolado não está disponível.'),
-      { code: 'AGENT_SANDBOX_REQUIRED', status: 503 },
-    );
-  }
+  workspace.sandboxPromise = (async () => {
+    try {
+      workspace.sandbox = await createExecutionSandbox(workspace.files);
+      workspace.sandboxError = null;
+      return workspace.sandbox;
+    } catch (error) {
+      workspace.sandboxError = error;
+      console.error('Prism isolated workspace unavailable:', {
+        code: error?.code || 'SANDBOX_UNAVAILABLE',
+        message: String(error?.message || 'Sandbox indisponível').slice(0, 300),
+      });
+      throw Object.assign(
+        new Error('Execução bloqueada: o ambiente isolado não está disponível.'),
+        { code: 'AGENT_SANDBOX_REQUIRED', status: 503 },
+      );
+    } finally {
+      workspace.sandboxPromise = null;
+    }
+  })();
+  return workspace.sandboxPromise;
 }
 
 export async function createAgentWorkspace({ projectId, userId } = {}) {
@@ -185,7 +300,7 @@ export async function runWorkspaceCommand({ workspace, command, cwd = '.', timeo
   if (workDir !== workspace.root && !workDir.startsWith(workspace.root + path.sep)) {
     throw Object.assign(new Error('Diretório fora do workspace.'), { code: 'INVALID_WORKSPACE_CWD' });
   }
-  await fs.access(workDir);
+  if (!workspace.sandbox) await fs.access(workDir);
   const limit = Math.min(Math.max(Number(timeoutMs) || DEFAULT_TIMEOUT, 5000), MAX_TIMEOUT);
 
   if (requiresSandboxRuntime() && !workspace.sandbox) {
@@ -327,16 +442,16 @@ export async function executeAgentTool(tool,args,workspace,execution=null){
   if(tool==='prism_write_file')return upsertProjectFile(workspace,args.path,args.content);
   if(tool==='prism_list_files')return listProjectFiles(workspace);
   if(tool==='prism_verify'){
-    try{return {...await verifyWorkspace({workspace,command:args.command,signal:execution?.signal}),workspaceSync:await syncWorkspaceToProject(workspace)}}
-    catch(error){await syncWorkspaceToProject(workspace).catch(()=>{});throw error;}
+    try{return {...await verifyWorkspace({workspace,command:args.command,signal:execution?.signal}),workspaceSync:await syncWorkspaceChanges(workspace)}}
+    catch(error){await syncWorkspaceChanges(workspace).catch(()=>{});throw error;}
   }
   if(tool==='prism_exec'){
-    try{return {...await runWorkspaceCommand({workspace,command:args.command,cwd:args.cwd||'.',timeoutMs:args.timeoutMs,signal:execution?.signal,onOutput:(chunk)=>execution?.onProgress?.({type:'command_output',timestamp:Date.now(),stream:chunk.stream,text:String(chunk.text||'').slice(-4000)})}),workspaceSync:await syncWorkspaceToProject(workspace)}}
-    catch(error){await syncWorkspaceToProject(workspace).catch(()=>{});throw error;}
+    try{return {...await runWorkspaceCommand({workspace,command:args.command,cwd:args.cwd||'.',timeoutMs:args.timeoutMs,signal:execution?.signal,onOutput:(chunk)=>execution?.onProgress?.({type:'command_output',timestamp:Date.now(),stream:chunk.stream,text:String(chunk.text||'').slice(-4000)})}),workspaceSync:await syncWorkspaceChanges(workspace)}}
+    catch(error){await syncWorkspaceChanges(workspace).catch(()=>{});throw error;}
   }
   if(tool==='prism_build'){
-    try{return {...await buildWorkspace({workspace,target:String(args.target||''),signal:execution?.signal}),workspaceSync:await syncWorkspaceToProject(workspace)}}
-    catch(error){await syncWorkspaceToProject(workspace).catch(()=>{});throw error;}
+    try{return {...await buildWorkspace({workspace,target:String(args.target||''),signal:execution?.signal}),workspaceSync:await syncWorkspaceChanges(workspace)}}
+    catch(error){await syncWorkspaceChanges(workspace).catch(()=>{});throw error;}
   }
   throw Object.assign(new Error('Ferramenta do runtime não encontrada.'),{code:'AGENT_TOOL_NOT_FOUND'});
 }

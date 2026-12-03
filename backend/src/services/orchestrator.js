@@ -425,12 +425,6 @@ async function runCoreOrchestration(prompt, effort = 'medium', profile = null, c
         files: workspace.files.length,
         isolated: Boolean(workspace.sandbox),
       });
-      if (workspace.sandboxError) {
-        emit(execution, 'sandbox_unavailable', {
-          code: workspace.sandboxError?.code || 'AGENT_SANDBOX_UNAVAILABLE',
-          message: 'Execução de comandos indisponível: não foi possível iniciar o ambiente isolado.',
-        });
-      }
     }
 
     if (userId) {
@@ -464,7 +458,7 @@ async function runCoreOrchestration(prompt, effort = 'medium', profile = null, c
       options.enableSkills === false ? [] : skillToolDefinitions();
 
     const tools = [
-      ...agentToolDefinitions({ sandboxReady: Boolean(workspace?.sandbox) }).map((tool) => ({
+      ...agentToolDefinitions({ workspaceAvailable: Boolean(workspace) }).map((tool) => ({
         ...tool,
         kind: 'native',
       })),

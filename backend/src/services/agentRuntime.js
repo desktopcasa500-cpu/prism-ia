@@ -339,6 +339,8 @@ export async function runWorkspaceCommand({ workspace, command, cwd = '.', timeo
         cmd: executable,
         args: parts,
         cwd: requestedCwd === '.' ? '/vercel/sandbox' : path.posix.join('/vercel/sandbox', requestedCwd),
+        timeoutMs: limit,
+        signal,
       });
       const interruption = new Promise((_, reject) => {
         timer = setTimeout(() => {
@@ -426,8 +428,14 @@ async function buildJavaScriptWorkspace(workspace,signal){
 
 export async function buildWorkspace({workspace,target,signal}){
   if(!workspace?.files?.length)throw Object.assign(new Error('Nenhum arquivo disponível para build.'),{code:'WORKSPACE_REQUIRED'});const allowed=new Set(['jar','win32-x64','zip','js']);if(!allowed.has(target))throw Object.assign(new Error('Destino de build não suportado.'),{code:'TARGET_UNSUPPORTED'});
-  if(target==='js')return buildJavaScriptWorkspace(workspace,signal);
-  if(target==='zip')return zipWorkspace(workspace);
+  if (target === 'js') return buildJavaScriptWorkspace(workspace, signal);
+  if (target === 'zip') return zipWorkspace(workspace);
+  if (requiresSandboxRuntime()) {
+    throw Object.assign(
+      new Error('Este formato de compilação ainda não está habilitado na produção. Os builds Java/Windows precisam ser migrados para o executor isolado.'),
+      { code: 'ISOLATED_BUILD_REQUIRED', status: 503 },
+    );
+  }
   const build=await buildProject({projectName:workspace.project.name,files:workspace.files,target});const expiresAt=Date.now()+DOWNLOAD_TTL;await pool.query("INSERT INTO builds(id,user_id,project_id,platform,filename,status,output_path,expires_at) VALUES($1,$2,$3,$4,$5,'completed',$6,to_timestamp($7/1000.0))",[build.buildId,workspace.userId,workspace.projectId,target,build.filename,build.outputPath,expiresAt]);return{ok:true,type:'build',buildId:build.buildId,filename:build.filename,size:build.size,expiresAt:new Date(expiresAt).toISOString(),downloadPath:`/api/builds/${build.buildId}/download?token=${encodeURIComponent(signDownload(build.buildId,workspace.userId,expiresAt))}`,details:build.details};
 }
 

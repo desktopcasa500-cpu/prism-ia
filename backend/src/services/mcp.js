@@ -5,6 +5,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { pool } from '../db/pool.js';
+import { isPrivateAddress } from './webSearch.js';
 
 const MCP_TIMEOUT = 35_000;
 const MAX_TOOL_RESULT = 30_000;
@@ -53,36 +54,31 @@ export function decryptSecret(value) {
   return Buffer.concat([decipher.update(Buffer.from(dataPart, 'base64url')), decipher.final()]).toString('utf8');
 }
 
-function isPrivateIp(address) {
-  if (net.isIP(address) === 4) {
-    const [a, b] = address.split('.').map(Number);
-    return a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-  }
-  if (net.isIP(address) === 6) {
-    const normalized = address.toLowerCase();
-    if (normalized.startsWith('::ffff:')) return isPrivateIp(normalized.slice(7));
-    return normalized === '::1' || normalized.startsWith('fc') || normalized.startsWith('fd') || normalized.startsWith('fe80:');
-  }
-  return false;
-}
 
 async function assertSafeUrl(rawUrl) {
   let url;
   try { url = new URL(rawUrl); } catch { throw new Error('Endpoint MCP inválido'); }
   if (!['https:', 'http:'].includes(url.protocol)) throw new Error('Endpoint MCP deve usar HTTP ou HTTPS');
   if (url.username || url.password) throw new Error('Credenciais não podem ficar embutidas na URL');
-  if (url.protocol === 'http:' && process.env.NODE_ENV === 'production' && process.env.MCP_ALLOW_HTTP !== 'true') throw new Error('Endpoints HTTP não são permitidos em produção');
+  if (url.protocol !== 'https:' && process.env.NODE_ENV === 'production') throw new Error('Endpoints MCP devem usar HTTPS em produção');
   const hostname = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (process.env.NODE_ENV === 'production' && !allowedMcpHost(hostname)) {
     throw new Error('Host MCP não autorizado neste ambiente.');
   }
-  if (process.env.MCP_ALLOW_PRIVATE_HOSTS !== 'true') {
-    if (hostname === 'localhost' || hostname.endsWith('.localhost') || isPrivateIp(hostname)) throw new Error('Endpoint MCP local ou privado bloqueado');
+  const enforcePublicAddress = process.env.NODE_ENV === 'production' || process.env.MCP_ALLOW_PRIVATE_HOSTS !== 'true';
+  if (enforcePublicAddress) {
+    if (hostname === 'localhost' || hostname.endsWith('.localhost') || isPrivateAddress(hostname)) {
+      throw new Error('Endpoint MCP local ou privado bloqueado');
+    }
     const addresses = await dns.lookup(hostname, { all: true, verbatim: true }).catch((error) => {
-      if (error?.code === 'ENOTFOUND' || error?.code === 'EAI_AGAIN') throw new Error('Não foi possível resolver o endpoint MCP');
+      if (error?.code === 'ENOTFOUND' || error?.code === 'EAI_AGAIN') {
+        throw new Error('Não foi possível resolver o endpoint MCP');
+      }
       throw error;
     });
-    if (addresses.some((entry) => isPrivateIp(entry.address))) throw new Error('Endpoint MCP resolve para endereço privado');
+    if (!addresses.length || addresses.some((entry) => isPrivateAddress(entry.address))) {
+      throw new Error('Endpoint MCP resolve para endereço privado ou reservado');
+    }
   }
   return url;
 }

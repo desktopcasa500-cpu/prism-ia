@@ -67,7 +67,7 @@ async function assertSafeUrl(rawUrl) {
   }
   const enforcePublicAddress = process.env.NODE_ENV === 'production' || process.env.MCP_ALLOW_PRIVATE_HOSTS !== 'true';
   if (enforcePublicAddress) {
-    if (hostname === 'localhost' || hostname.endsWith('.localhost') || isPrivateAddress(hostname)) {
+    if (hostname === 'localhost' || hostname.endsWith('.localhost') || (net.isIP(hostname) && isPrivateAddress(hostname))) {
       throw new Error('Endpoint MCP local ou privado bloqueado');
     }
     const addresses = await dns.lookup(hostname, { all: true, verbatim: true }).catch((error) => {

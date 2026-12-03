@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { cleanPath, isSensitiveProjectPath, validateCommand } from '../backend/src/services/agentRuntime.js';
 import { isPrivateAddress } from '../backend/src/services/webSearch.js';
+import { enforceVerifiedTls } from '../backend/src/db/pool.js';
 
 test('project paths stay inside the workspace', () => {
   assert.equal(cleanPath('src/components/App.jsx'), 'src/components/App.jsx');
@@ -54,6 +55,16 @@ test('legacy shell override cannot disable command restrictions', () => {
     if (previous === undefined) delete process.env.PRISM_ALLOW_SHELL_COMMANDS;
     else process.env.PRISM_ALLOW_SHELL_COMMANDS = previous;
   }
+});
+
+test('production database URLs always verify the TLS certificate and hostname', () => {
+  const input = 'postgresql://prism:secret@db.example.com/app?sslmode=require&ssl=0&channel_binding=require';
+  const secured = new URL(enforceVerifiedTls(input));
+  assert.equal(secured.searchParams.get('sslmode'), 'verify-full');
+  assert.equal(secured.searchParams.get('uselibpqcompat'), 'true');
+  assert.equal(secured.searchParams.has('ssl'), false);
+  assert.equal(secured.searchParams.get('channel_binding'), 'require');
+  assert.equal(secured.password, 'secret');
 });
 
 test('web page fetching rejects private, reserved and non-routable addresses', () => {

@@ -1,0 +1,71 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { cleanPath, validateCommand } from '../backend/src/services/agentRuntime.js';
+import { isPrivateAddress } from '../backend/src/services/webSearch.js';
+
+test('project paths stay inside the workspace', () => {
+  assert.equal(cleanPath('src/components/App.jsx'), 'src/components/App.jsx');
+  assert.equal(cleanPath('.env'), '.env');
+  assert.equal(cleanPath('.', { allowRoot: true }), '.');
+
+  for (const candidate of [
+    '../secrets.txt',
+    '..\\..\\secrets.txt',
+    '/etc/passwd',
+    'C:\\Windows\\win.ini',
+    'src//App.jsx',
+    'src/../App.jsx',
+  ]) {
+    assert.throws(() => cleanPath(candidate), { code: 'INVALID_PROJECT_PATH' });
+  }
+});
+
+test('only allowlisted executables and shell-free arguments are accepted', () => {
+  assert.equal(validateCommand('node --version'), 'node --version');
+  assert.equal(validateCommand('npm run build'), 'npm run build');
+
+  assert.throws(() => validateCommand('/usr/bin/node --version'), { code: 'COMMAND_PATH_NOT_ALLOWED' });
+  assert.throws(() => validateCommand('./node --version'), { code: 'COMMAND_PATH_NOT_ALLOWED' });
+  assert.throws(() => validateCommand('bash -c "echo unsafe"'), { code: 'COMMAND_NOT_ALLOWED' });
+  assert.throws(() => validateCommand('node --version && whoami'), { code: 'SHELL_OPERATOR_BLOCKED' });
+  assert.throws(() => validateCommand('rm -rf /'), { code: 'COMMAND_BLOCKED' });
+});
+
+test('legacy shell override cannot disable command restrictions', () => {
+  const previous = process.env.PRISM_ALLOW_SHELL_COMMANDS;
+  process.env.PRISM_ALLOW_SHELL_COMMANDS = 'true';
+  try {
+    assert.throws(() => validateCommand('bash -c "echo unsafe"'), { code: 'COMMAND_NOT_ALLOWED' });
+    assert.throws(() => validateCommand('node --version; whoami'), { code: 'SHELL_OPERATOR_BLOCKED' });
+  } finally {
+    if (previous === undefined) delete process.env.PRISM_ALLOW_SHELL_COMMANDS;
+    else process.env.PRISM_ALLOW_SHELL_COMMANDS = previous;
+  }
+});
+
+test('web page fetching rejects private, reserved and non-routable addresses', () => {
+  const blocked = [
+    '0.0.0.0',
+    '10.0.0.1',
+    '100.64.0.1',
+    '127.0.0.1',
+    '169.254.169.254',
+    '172.16.0.1',
+    '192.168.1.1',
+    '198.18.0.1',
+    '203.0.113.10',
+    '224.0.0.1',
+    '::',
+    '::1',
+    'fc00::1',
+    'fe80::1',
+    '::ffff:192.168.1.1',
+    '2001:db8::1',
+    '2002::1',
+  ];
+
+  for (const address of blocked) assert.equal(isPrivateAddress(address), true, address);
+  assert.equal(isPrivateAddress('1.1.1.1'), false);
+  assert.equal(isPrivateAddress('2606:4700:4700::1111'), false);
+});

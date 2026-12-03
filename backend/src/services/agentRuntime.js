@@ -7,6 +7,7 @@ import { pool } from '../db/pool.js';
 import { buildProject } from './buildService.js';
 import { zipWorkspace } from './artifactService.js';
 import { syncWorkspaceToProject } from './workspaceSync.js';
+import { Sandbox } from '@vercel/sandbox';
 
 const MAX_FILES = 500;
 const MAX_FILE_BYTES = 2_000_000;
@@ -26,10 +27,68 @@ function executionEnv() {
   return env;
 }
 
+function sandboxNetworkPolicy() {
+  // User-controlled code receives no general network access. Package downloads
+  // are an explicit opt-in and remain limited to the public npm registry.
+  return process.env.PRISM_SANDBOX_NETWORK === 'packages'
+    ? { allow: { 'registry.npmjs.org': [] } }
+    : 'deny-all';
+}
+
+async function createExecutionSandbox(files) {
+  const sandbox = await Sandbox.create({
+    resources: { vcpus: 1 },
+    timeout: MAX_TIMEOUT,
+    persistent: false,
+    networkPolicy: sandboxNetworkPolicy(),
+  });
+  const sourceFiles = files
+    .filter((file) => file.kind !== 'folder')
+    .map((file) => ({
+      path: cleanPath(file.path),
+      content: Buffer.from(String(file.content || ''), 'utf8'),
+    }));
+  if (sourceFiles.length) await sandbox.writeFiles(sourceFiles);
+  return sandbox;
+}
+
 function safeName(value,fallback='prism-project'){return String(value||fallback).replace(/[^a-z0-9._-]+/gi,'-').replace(/^-+|-+$/g,'')||fallback;}
-function cleanPath(value){const relative=String(value||'').replace(/^[/\\]+/,'');if(!relative||relative.includes('..')||path.isAbsolute(relative))throw Object.assign(new Error('Caminho de arquivo inválido.'),{code:'INVALID_PROJECT_PATH'});return relative;}
+function cleanPath(value, { allowRoot = false } = {}) {
+  const raw = String(value || '').trim().replace(/\\/g, '/');
+  if (allowRoot && (!raw || raw === '.' || raw === './')) return '.';
+  if (
+    !raw
+    || raw.startsWith('/')
+    || path.posix.isAbsolute(raw)
+    || /^[a-zA-Z]:/.test(raw)
+    || raw.includes('\0')
+    || raw.split('/').some((segment) => !segment || segment === '.' || segment === '..')
+  ) {
+    throw Object.assign(new Error('Caminho de arquivo inválido.'), { code: 'INVALID_PROJECT_PATH' });
+  }
+  return raw;
+}
 function executableOf(command){const first=String(command||'').trim().match(/^["']?([^\s"']+)["']?/);return first?.[1]?.split(/[\\/]/).pop()?.toLowerCase()||'';}
-function validateCommand(command){const value=String(command||'').trim();if(!value)throw Object.assign(new Error('Comando vazio.'),{code:'COMMAND_REQUIRED'});if(value.length>2000)throw Object.assign(new Error('Comando muito longo.'),{code:'COMMAND_TOO_LONG'});if(BLOCKED.some((pattern)=>pattern.test(value)))throw Object.assign(new Error('Comando bloqueado pela política de segurança.'),{code:'COMMAND_BLOCKED'});if(process.env.PRISM_ALLOW_SHELL_COMMANDS==='true')return value;const executable=executableOf(value);if(!SAFE_EXECUTABLES.has(executable))throw Object.assign(new Error(`Executável não permitido: ${executable||'desconhecido'}.`),{code:'COMMAND_NOT_ALLOWED'});if(/[;&|`<>]/.test(value))throw Object.assign(new Error('Operadores de shell estão desabilitados neste modo seguro.'),{code:'SHELL_OPERATOR_BLOCKED'});return value;}
+export function validateCommand(command) {
+  const value = String(command || '').trim();
+  if (!value) throw Object.assign(new Error('Comando vazio.'), { code: 'COMMAND_REQUIRED' });
+  if (value.length > 2000) throw Object.assign(new Error('Comando muito longo.'), { code: 'COMMAND_TOO_LONG' });
+  if (BLOCKED.some((pattern) => pattern.test(value))) {
+    throw Object.assign(new Error('Comando bloqueado pela política de segurança.'), { code: 'COMMAND_BLOCKED' });
+  }
+  const executableToken = value.match(/^["']?([^\\s"']+)["']?/)?.[1] || '';
+  if (/[\\/]/.test(executableToken)) {
+    throw Object.assign(new Error('Executáveis por caminho absoluto ou relativo não são permitidos.'), { code: 'COMMAND_PATH_NOT_ALLOWED' });
+  }
+  const executable = executableOf(value);
+  if (!SAFE_EXECUTABLES.has(executable)) {
+    throw Object.assign(new Error(`Executável não permitido: ${executable || 'desconhecido'}.`), { code: 'COMMAND_NOT_ALLOWED' });
+  }
+  if (/[;&|`<>]/.test(value)) {
+    throw Object.assign(new Error('Operadores de shell estão desabilitados.'), { code: 'SHELL_OPERATOR_BLOCKED' });
+  }
+  return value;
+}
 function splitCommand(command){const parts=[];let token='';let quote='';for(const char of String(command)){if(quote){if(char===quote)quote='';else token+=char;continue;}if(char==='"'||char==="'"){quote=char;continue;}if(/\s/.test(char)){if(token){parts.push(token);token='';}}else token+=char;}if(quote)throw Object.assign(new Error('Aspas não fechadas no comando.'),{code:'COMMAND_PARSE_ERROR'});if(token)parts.push(token);return parts;}
 function signDownload(buildId,userId,expiresAt){const payload=`${buildId}.${userId}.${expiresAt}`;const secret=downloadSecretValue();if(!secret)throw Object.assign(new Error('Segredo de download de build não configurado.'),{code:'BUILD_DOWNLOAD_SECRET_MISSING',status:503});const sig=crypto.createHmac('sha256',secret).update(payload).digest('hex');return Buffer.from(`${payload}.${sig}`).toString('base64url');}
 
@@ -51,6 +110,7 @@ async function upsertProjectFile(workspace, filePath, content){
   const target=path.join(workspace.root,relative);if(!target.startsWith(workspace.root+path.sep))throw Object.assign(new Error('Caminho fora do workspace.'),{code:'INVALID_PROJECT_PATH'});
   const existed=workspace.files.some((file)=>file.path===relative);
   await fs.mkdir(path.dirname(target),{recursive:true});await fs.writeFile(target,value,'utf8');
+  if (workspace.sandbox) await workspace.sandbox.writeFiles([{ path: relative, content: Buffer.from(value, 'utf8') }]);
   await pool.query(`INSERT INTO project_files(project_id,user_id,path,content,kind,updated_at) VALUES($1,$2,$3,$4,'file',now()) ON CONFLICT(project_id,path) DO UPDATE SET content=EXCLUDED.content,kind='file',updated_at=now()`,[workspace.projectId,workspace.userId,relative,value]);
   workspace.files = [...workspace.files.filter((file)=>file.path!==relative),{path:relative,content:value,kind:'file'}].sort((a,b)=>a.path.localeCompare(b.path));
   return {path:relative,bytes:Buffer.byteLength(value,'utf8'),created:!existed};
@@ -63,12 +123,108 @@ async function readProjectFile(workspace,filePath){
 
 async function listProjectFiles(workspace){return workspace.files.map((file)=>({path:file.path,bytes:Buffer.byteLength(String(file.content||''),'utf8'),kind:file.kind||'file'}));}
 
-export async function createAgentWorkspace({projectId,userId}={}){if(!projectId||!userId)return null;const loaded=await loadProject(projectId,userId);const root=await fs.mkdtemp(path.join(os.tmpdir(),`prism-agent-${crypto.randomUUID()}-`));await writeFiles(root,loaded.files);return{root,projectId,userId,project:loaded.project,files:loaded.files,readFile:(filePath)=>readProjectFile({root,projectId,userId,files:loaded.files},filePath),async cleanup(){await fs.rm(root,{recursive:true,force:true}).catch(()=>{});}};}
+export async function createAgentWorkspace({ projectId, userId } = {}) {
+  if (!projectId || !userId) return null;
+  const loaded = await loadProject(projectId, userId);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), `prism-agent-${crypto.randomUUID()}-`));
+  await writeFiles(root, loaded.files);
 
-export async function runWorkspaceCommand({workspace,command,cwd='.',timeoutMs=DEFAULT_TIMEOUT,onOutput,signal}={}){
-  if(!workspace?.root)throw Object.assign(new Error('Nenhum workspace de projeto está selecionado.'),{code:'WORKSPACE_REQUIRED'});
-  if(signal?.aborted)throw Object.assign(new Error('Execução cancelada.'),{code:'REQUEST_ABORTED'});
-  const safeCommand=validateCommand(command);const parts=splitCommand(safeCommand);const executable=parts.shift();const requestedCwd=cleanPath(cwd||'.');const workDir=path.resolve(workspace.root,requestedCwd);if(!workDir.startsWith(workspace.root))throw Object.assign(new Error('Diretório fora do workspace.'),{code:'INVALID_WORKSPACE_CWD'});await fs.access(workDir);const limit=Math.min(Math.max(Number(timeoutMs)||DEFAULT_TIMEOUT,5000),MAX_TIMEOUT);
+  let sandbox = null;
+  let sandboxError = null;
+  const requiresIsolation = process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
+  if (requiresIsolation) {
+    try {
+      sandbox = await createExecutionSandbox(loaded.files);
+    } catch (error) {
+      await sandbox?.stop().catch(() => {});
+      sandbox = null;
+      sandboxError = error;
+      console.error('Prism isolated workspace unavailable:', {
+        code: error?.code || 'SANDBOX_UNAVAILABLE',
+        message: String(error?.message || 'Sandbox indisponível').slice(0, 300),
+      });
+    }
+  }
+
+  const workspace = {
+    root,
+    sandbox,
+    sandboxError,
+    projectId,
+    userId,
+    project: loaded.project,
+    files: loaded.files,
+    readFile: (filePath) => readProjectFile(workspace, filePath),
+    async cleanup() {
+      await sandbox?.stop().catch(() => {});
+      await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+    },
+  };
+  return workspace;
+}
+
+export async function runWorkspaceCommand({ workspace, command, cwd = '.', timeoutMs = DEFAULT_TIMEOUT, onOutput, signal } = {}) {
+  if (!workspace?.root) throw Object.assign(new Error('Nenhum workspace de projeto está selecionado.'), { code: 'WORKSPACE_REQUIRED' });
+  if (signal?.aborted) throw Object.assign(new Error('Execução cancelada.'), { code: 'REQUEST_ABORTED' });
+
+  const safeCommand = validateCommand(command);
+  const parts = splitCommand(safeCommand);
+  const executable = parts.shift();
+  const requestedCwd = cleanPath(cwd || '.', { allowRoot: true });
+  const workDir = path.resolve(workspace.root, requestedCwd);
+  if (workDir !== workspace.root && !workDir.startsWith(workspace.root + path.sep)) {
+    throw Object.assign(new Error('Diretório fora do workspace.'), { code: 'INVALID_WORKSPACE_CWD' });
+  }
+  await fs.access(workDir);
+  const limit = Math.min(Math.max(Number(timeoutMs) || DEFAULT_TIMEOUT, 5000), MAX_TIMEOUT);
+
+  if (process.env.NODE_ENV === 'production' && !workspace.sandbox) {
+    throw Object.assign(
+      new Error('Execução bloqueada: o ambiente isolado não está disponível.'),
+      { code: 'AGENT_SANDBOX_REQUIRED', status: 503 },
+    );
+  }
+
+  if (workspace.sandbox) {
+    let timer = null;
+    let abortListener = null;
+    const stopSandbox = () => workspace.sandbox.stop().catch(() => {});
+    try {
+      const commandPromise = workspace.sandbox.runCommand({
+        cmd: executable,
+        args: parts,
+        cwd: requestedCwd === '.' ? '/vercel/sandbox' : path.posix.join('/vercel/sandbox', requestedCwd),
+        timeoutMs: limit,
+      });
+      const interruption = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          stopSandbox();
+          reject(Object.assign(new Error('O comando excedeu o tempo máximo.'), { code: 'COMMAND_TIMEOUT' }));
+        }, limit + 1000);
+        abortListener = () => {
+          stopSandbox();
+          reject(Object.assign(new Error('Execução cancelada.'), { code: 'REQUEST_ABORTED' }));
+        };
+        signal?.addEventListener('abort', abortListener, { once: true });
+      });
+      const result = await Promise.race([commandPromise, interruption]);
+      const stdout = String(await result.stdout()).slice(-MAX_OUTPUT);
+      const stderr = String(await result.stderr()).slice(-MAX_OUTPUT);
+      if (result.exitCode !== 0) {
+        throw Object.assign(
+          new Error(String(stderr || stdout || `Processo finalizado com código ${result.exitCode}`).slice(-MAX_OUTPUT)),
+          { code: 'COMMAND_FAILED', exitCode: result.exitCode },
+        );
+      }
+      if (stdout) onOutput?.({ stream: 'stdout', text: stdout.slice(-4000) });
+      if (stderr) onOutput?.({ stream: 'stderr', text: stderr.slice(-4000) });
+      return { ok: true, command: safeCommand, cwd: requestedCwd, exitCode: 0, stdout, stderr, isolated: true };
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (abortListener) signal?.removeEventListener('abort', abortListener);
+    }
+  }
+
   return new Promise((resolve,reject)=>{const child=spawn(executable,parts,{cwd:workDir,windowsHide:true,shell:false,stdio:['ignore','pipe','pipe'],env:executionEnv()});let stdout='';let stderr='';let settled=false;const emit=(stream,chunk)=>{const text=String(chunk||'');if(stream==='stdout')stdout=`${stdout}${text}`.slice(-MAX_OUTPUT);else stderr=`${stderr}${text}`.slice(-MAX_OUTPUT);onOutput?.({stream,text:text.slice(-4000)});};let timer=null;const abort=()=>{child.kill('SIGKILL');finish(reject,Object.assign(new Error('Execução cancelada.'),{code:'REQUEST_ABORTED'}));};const finish=(fn,value)=>{if(settled)return;settled=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);fn(value);};timer=setTimeout(()=>{child.kill('SIGKILL');finish(reject,Object.assign(new Error('O comando excedeu o tempo máximo.'),{code:'COMMAND_TIMEOUT'}));},limit);signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();child.stdout.on('data',(chunk)=>emit('stdout',chunk));child.stderr.on('data',(chunk)=>emit('stderr',chunk));child.on('error',(error)=>finish(reject,error));child.on('close',(code,signal)=>{if(code!==0)return finish(reject,Object.assign(new Error(String(stderr||stdout||`Processo finalizado com código ${code}`).slice(-MAX_OUTPUT)),{code:'COMMAND_FAILED',exitCode:code,signal}));finish(resolve,{ok:true,command:safeCommand,cwd:requestedCwd,exitCode:0,stdout,stderr});});});
 }
 
@@ -118,21 +274,18 @@ const EXECUTION_AGENT_TOOLS = [
   {modelName:'prism_verify',serverId:'prism-agent',serverName:'Prism Agent Runtime',toolName:'verify_project',kind:'native',description:'Executa verificações apropriadas ao projeto em um ambiente isolado.',inputSchema:{type:'object',properties:{command:{type:'string'}}}},
 ];
 
-export function agentToolDefinitions(){
-  return process.env.NODE_ENV === 'production'
-    ? BASE_AGENT_TOOLS
-    : [...BASE_AGENT_TOOLS, ...EXECUTION_AGENT_TOOLS];
+export function agentToolDefinitions({ sandboxReady = false } = {}) {
+  if (process.env.NODE_ENV === 'production') {
+    return sandboxReady ? [...BASE_AGENT_TOOLS, ...EXECUTION_AGENT_TOOLS] : BASE_AGENT_TOOLS;
+  }
+  return [...BASE_AGENT_TOOLS, ...EXECUTION_AGENT_TOOLS];
 }
 
 export async function executeAgentTool(tool,args,workspace,execution=null){
   const executionTool = new Set(['prism_exec','prism_build','prism_verify']);
-  if (
-    process.env.NODE_ENV === 'production' &&
-    executionTool.has(tool) &&
-    String(process.env.PRISM_UNSANDBOXED_AGENT || '').toLowerCase() !== 'true'
-  ) {
+  if (process.env.NODE_ENV === 'production' && executionTool.has(tool) && !workspace?.sandbox) {
     throw Object.assign(
-      new Error('Execução de código está desativada neste ambiente até um worker isolado estar configurado.'),
+      new Error('Execução bloqueada: o ambiente isolado não está disponível.'),
       { code: 'AGENT_SANDBOX_REQUIRED', status: 503 },
     );
   }

@@ -183,7 +183,8 @@ export function isPrivateAddress(address) {
     // Only globally-routable unicast IPv6 (2000::/3) is accepted.
     const firstGroup = Number.parseInt(value.split(':')[0] || '0', 16);
     if (!Number.isFinite(firstGroup) || firstGroup < 0x2000 || firstGroup > 0x3fff) return true;
-    if (value.startsWith('2001:db8:') || value.startsWith('2001:0000:') || value.startsWith('2002:')) return true;
+    const secondGroup = Number.parseInt(value.split(':')[1] || '0', 16);
+    if ((firstGroup === 0x2001 && (secondGroup === 0x0db8 || secondGroup === 0x0000 || secondGroup === 0x0010 || secondGroup === 0x0020)) || firstGroup === 0x2002) return true;
     return false;
   }
 

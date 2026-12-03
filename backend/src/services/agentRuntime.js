@@ -52,7 +52,13 @@ export function isSensitiveProjectPath(value) {
     || basename === 'id_ed25519'
     || basename.endsWith('.pem')
     || basename.endsWith('.key')
-    || relative.split('/').some((part) => part === '.ssh');
+    || basename.endsWith('.p12')
+    || basename.endsWith('.pfx')
+    || basename.endsWith('.jks')
+    || basename === '.pypirc'
+    || relative.split('/').some((part) => part === '.ssh' || part === '.aws' || part === '.gnupg')
+    || relative === '.docker/config.json'
+    || relative === '.config/gcloud/application_default_credentials.json';
 }
 
 async function createExecutionSandbox(files) {
@@ -79,7 +85,7 @@ async function createExecutionSandbox(files) {
 
 function safeName(value,fallback='prism-project'){return String(value||fallback).replace(/[^a-z0-9._-]+/gi,'-').replace(/^-+|-+$/g,'')||fallback;}
 export function cleanPath(value, { allowRoot = false } = {}) {
-  const raw = String(value || '').replace(/\\/g, '/');
+  const raw = String(value || '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
   if (allowRoot && (!raw || raw === '.' || raw === './')) return '.';
   if (
     !raw

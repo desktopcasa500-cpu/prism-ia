@@ -256,39 +256,6 @@ async function readNodeResponseBody(response) {
   }
   return Buffer.concat(chunks).toString('utf8');
 }
-async function safeUrl(value) {
-  const parsed = new URL(String(value || '').trim());
-  if (!['http:', 'https:'].includes(parsed.protocol)) {
-    throw Object.assign(new Error('Somente URLs HTTP/HTTPS são permitidas.'), { code: 'INVALID_URL' });
-  }
-  if (parsed.username || parsed.password) {
-    throw Object.assign(new Error('URLs com credenciais embutidas são bloqueadas.'), { code: 'INVALID_URL' });
-  }
-  const addresses = await assertSafePublicHost(parsed.hostname);
-  if (addresses.some(isPrivateAddress)) {
-    throw Object.assign(new Error('URL privada ou de rede interna bloqueada.'), { code: 'PRIVATE_URL_BLOCKED' });
-  }
-  return parsed;
-}
-
-async function readResponseBody(response) {
-  const reader = response.body?.getReader?.();
-  if (!reader) return String(await response.text()).slice(0, MAX_PAGE_BYTES);
-  const chunks = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_PAGE_BYTES) {
-      await reader.cancel().catch(() => {});
-      throw Object.assign(new Error('Página excede o limite de leitura.'), { code: 'PAGE_TOO_LARGE' });
-    }
-    chunks.push(Buffer.from(value));
-  }
-  return Buffer.concat(chunks).toString('utf8');
-}
-
 export async function fetchWebPage(value) {
   let destination = await safeUrl(value);
   for (let attempt = 0; attempt < 4; attempt += 1) {

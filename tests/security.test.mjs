@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { cleanPath, isSensitiveProjectPath, validateCommand } from '../backend/src/services/agentRuntime.js';
+import { cleanPath, executionEnv, isSensitiveProjectPath, validateCommand } from '../backend/src/services/agentRuntime.js';
 import { isPrivateAddress } from '../backend/src/services/webSearch.js';
 import { enforceVerifiedTls } from '../backend/src/db/pool.js';
 
@@ -43,6 +43,23 @@ test('only allowlisted executables and shell-free arguments are accepted', () =>
   assert.throws(() => validateCommand('bash -c "echo unsafe"'), { code: 'COMMAND_NOT_ALLOWED' });
   assert.throws(() => validateCommand('node --version && whoami'), { code: 'SHELL_OPERATOR_BLOCKED' });
   assert.throws(() => validateCommand('rm -rf /'), { code: 'COMMAND_BLOCKED' });
+});
+
+test('child processes receive no API, database, signing or OAuth credentials', () => {
+  const names = ['GROQ_API_KEY', 'SUPABASE_SERVICE_ROLE_KEY', 'PGPASSWORD', 'JWT_SECRET', 'GOOGLE_CLIENT_SECRET', 'VERCEL_TOKEN'];
+  const previous = new Map(names.map((name) => [name, process.env[name]]));
+  try {
+    names.forEach((name) => { process.env[name] = 'test-secret-value'; });
+    process.env.PATH = '/usr/bin';
+    const env = executionEnv();
+    for (const name of names) assert.equal(Object.hasOwn(env, name), false, name);
+    assert.equal(env.PATH, '/usr/bin');
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
 });
 
 test('legacy shell override cannot disable command restrictions', () => {

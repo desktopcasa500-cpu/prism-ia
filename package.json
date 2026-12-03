@@ -31,14 +31,18 @@
     "prismjs": "^1.29.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "^6.26.0",
+    "react-router-dom": "^7.18.7",
     "stripe": "^22.6.1",
     "three": "^0.185.1",
-    "vite": "^5.4.0",
-    "zod": "^3.25.76",
+    "vite": "^6.4.6",
+    "zod": "^4.6.7",
     "@vercel/sandbox": "^5.0.0"
   },
   "engines": {
     "node": "24.x"
+  },
+  "overrides": {
+    "@vercel/cli-config": "0.3.8",
+    "tar": "8.1.0"
   }
 }

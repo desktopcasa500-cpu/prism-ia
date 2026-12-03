@@ -166,7 +166,7 @@ export async function createAgentWorkspace({ projectId, userId } = {}) {
     files: loaded.files,
     readFile: (filePath) => readProjectFile(workspace, filePath),
     async cleanup() {
-      await sandbox?.stop().catch(() => {});
+      await workspace.sandbox?.stop().catch(() => {});
       await fs.rm(root, { recursive: true, force: true }).catch(() => {});
     },
   };

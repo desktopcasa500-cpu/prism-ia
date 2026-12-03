@@ -27,6 +27,10 @@ function executionEnv() {
   return env;
 }
 
+function requiresSandboxRuntime() {
+  return process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
+}
+
 function sandboxNetworkPolicy() {
   // User-controlled code receives no general network access. Package downloads
   // are an explicit opt-in and remain limited to the public npm registry.
@@ -128,7 +132,7 @@ async function ensureExecutionSandbox(workspace) {
     throw Object.assign(new Error('Nenhum workspace de projeto está selecionado.'), { code: 'WORKSPACE_REQUIRED' });
   }
   if (workspace.sandbox) return workspace.sandbox;
-  if (process.env.NODE_ENV !== 'production') return null;
+  if (!requiresSandboxRuntime()) return null;
 
   try {
     workspace.sandbox = await createExecutionSandbox(workspace.files);
@@ -184,7 +188,7 @@ export async function runWorkspaceCommand({ workspace, command, cwd = '.', timeo
   await fs.access(workDir);
   const limit = Math.min(Math.max(Number(timeoutMs) || DEFAULT_TIMEOUT, 5000), MAX_TIMEOUT);
 
-  if (process.env.NODE_ENV === 'production' && !workspace.sandbox) {
+  if (requiresSandboxRuntime() && !workspace.sandbox) {
     throw Object.assign(
       new Error('Execução bloqueada: o ambiente isolado não está disponível.'),
       { code: 'AGENT_SANDBOX_REQUIRED', status: 503 },
@@ -290,7 +294,7 @@ export async function executeAgentTool(tool,args,workspace,execution=null){
   const requiresSandbox = tool === 'prism_exec'
     || tool === 'prism_verify'
     || (tool === 'prism_build' && String(args?.target || '') === 'js');
-  if (process.env.NODE_ENV === 'production' && executionTool.has(tool) && requiresSandbox) {
+  if (requiresSandboxRuntime() && executionTool.has(tool) && requiresSandbox) {
     await ensureExecutionSandbox(workspace);
   }
 

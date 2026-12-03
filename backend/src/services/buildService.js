@@ -23,7 +23,7 @@ function isSensitiveBuildPath(value) {
     || relative.split('/').some((part) => ['.ssh', '.aws', '.gnupg'].includes(part))
     || ['.docker/config.json', '.config/gcloud/application_default_credentials.json'].includes(relative);
 }
-const SECRET_ENV = /(?:^|_)(?:API_KEY|SECRET|CLIENT_SECRET|AUTH_SECRET|WEBHOOK_SECRET|TOKEN|PASSWORD|PASSWD|PGPASSWORD|PRIVATE_KEY|ENCRYPTION_KEY|DATABASE(?:_URL)?|REDIS_URL|POSTGRES(?:_PRISMA)?_URL|CONNECTION_STRING|ACCESS_KEY|SERVICE_ROLE_KEY|ROLE_KEY|SIGNING_KEY|CREDENTIALS?)(?:$|_)/i;
+const SECRET_ENV = /(?:^|_)(?:API_KEY|SECRET|CLIENT_SECRET|AUTH_SECRET|WEBHOOK_SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ENCRYPTION_KEY|DATABASE(?:_URL)?|REDIS_URL|POSTGRES(?:_PRISMA)?_URL|CONNECTION_STRING|ACCESS_KEY|SERVICE_ROLE_KEY|ROLE_KEY|SIGNING_KEY|CREDENTIALS?)(?:$|_)|^PGPASSWORD$/i;
 function executionEnv() {
   const env = { ...process.env };
   for (const name of Object.keys(env)) if (SECRET_ENV.test(name)) delete env[name];

@@ -184,7 +184,7 @@ export function isPrivateAddress(address) {
     const firstGroup = Number.parseInt(value.split(':')[0] || '0', 16);
     if (!Number.isFinite(firstGroup) || firstGroup < 0x2000 || firstGroup > 0x3fff) return true;
     const secondGroup = Number.parseInt(value.split(':')[1] || '0', 16);
-    if ((firstGroup === 0x2001 && (secondGroup === 0x0db8 || secondGroup === 0x0000 || secondGroup === 0x0010 || secondGroup === 0x0020)) || firstGroup === 0x2002) return true;
+    if ((firstGroup === 0x2001 && (secondGroup <= 0x01ff || secondGroup === 0x0db8)) || firstGroup === 0x2002 || (firstGroup === 0x3fff && secondGroup <= 0x000f)) return true;
     return false;
   }
 

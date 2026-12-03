@@ -72,7 +72,7 @@ async function createExecutionSandbox(files) {
     const sourceFiles = files
       .filter((file) => file.kind !== 'folder' && !isSensitiveProjectPath(file.path))
       .map((file) => ({
-        path: cleanPath(file.path),
+        path: path.posix.join('/vercel/sandbox', cleanPath(file.path)),
         content: Buffer.from(String(file.content || ''), 'utf8'),
       }));
     if (sourceFiles.length) await sandbox.writeFiles(sourceFiles);
@@ -159,7 +159,7 @@ async function upsertProjectFile(workspace,filePath,content){
   const existed=workspace.files.some((file)=>file.path===relative);
   await fs.mkdir(path.dirname(target),{recursive:true});
   await fs.writeFile(target,value,'utf8');
-  if(workspace.sandbox)await workspace.sandbox.writeFiles([{path:relative,content:Buffer.from(value,'utf8')}]);
+  if(workspace.sandbox)await workspace.sandbox.writeFiles([{path:path.posix.join('/vercel/sandbox',relative),content:Buffer.from(value,'utf8')}]);
   await pool.query(`INSERT INTO project_files(project_id,user_id,path,content,kind,updated_at) VALUES($1,$2,$3,$4,'file',now()) ON CONFLICT(project_id,path) DO UPDATE SET content=EXCLUDED.content,kind='file',updated_at=now()`,[workspace.projectId,workspace.userId,relative,value]);
   workspace.files=[...workspace.files.filter((file)=>file.path!==relative),{path:relative,content:value,kind:'file'}].sort((a,b)=>a.path.localeCompare(b.path));
   return{path:relative,bytes:Buffer.byteLength(value,'utf8'),created:!existed};
@@ -214,7 +214,7 @@ async function syncSandboxToWorkspace(workspace) {
   const files = [];
   let totalBytes = 0;
   for (const relative of remotePaths) {
-    const buffer = await workspace.sandbox.readFileToBuffer({ path: relative });
+    const buffer = await workspace.sandbox.readFileToBuffer({ path: path.posix.join('/vercel/sandbox', relative) });
     if (!buffer) continue;
     if (buffer.byteLength > MAX_FILE_BYTES) {
       throw Object.assign(new Error(`O arquivo ${relative} excede o limite de 2 MB; a sincronização foi interrompida.`), { code: 'WORKSPACE_SYNC_INCOMPLETE', status: 422 });
@@ -372,8 +372,8 @@ export async function runWorkspaceCommand({ workspace, command, cwd = '.', timeo
   return new Promise((resolve,reject)=>{const child=spawn(executable,parts,{cwd:workDir,windowsHide:true,shell:false,stdio:['ignore','pipe','pipe'],env:executionEnv()});let stdout='';let stderr='';let settled=false;const emit=(stream,chunk)=>{const text=String(chunk||'');if(stream==='stdout')stdout=`${stdout}${text}`.slice(-MAX_OUTPUT);else stderr=`${stderr}${text}`.slice(-MAX_OUTPUT);onOutput?.({stream,text:text.slice(-4000)});};let timer=null;const abort=()=>{child.kill('SIGKILL');finish(reject,Object.assign(new Error('Execução cancelada.'),{code:'REQUEST_ABORTED'}));};const finish=(fn,value)=>{if(settled)return;settled=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);fn(value);};timer=setTimeout(()=>{child.kill('SIGKILL');finish(reject,Object.assign(new Error('O comando excedeu o tempo máximo.'),{code:'COMMAND_TIMEOUT'}));},limit);signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();child.stdout.on('data',(chunk)=>emit('stdout',chunk));child.stderr.on('data',(chunk)=>emit('stderr',chunk));child.on('error',(error)=>finish(reject,error));child.on('close',(code,signal)=>{if(code!==0)return finish(reject,Object.assign(new Error(String(stderr||stdout||`Processo finalizado com código ${code}`).slice(-MAX_OUTPUT)),{code:'COMMAND_FAILED',exitCode:code,signal}));finish(resolve,{ok:true,command:safeCommand,cwd:requestedCwd,exitCode:0,stdout,stderr});});});
 }
 
-async function verifyJava(workspace,signal){const javaFiles=workspace.files.filter((file)=>/\.java$/i.test(file.path));if(!javaFiles.length)return null;await fs.mkdir(path.join(workspace.root,'.prism-classes'),{recursive:true});const result=await runWorkspaceCommand({workspace,command:`javac -d .prism-classes ${javaFiles.map((file)=>`"${file.path}"`).join(' ')}`,timeoutMs:240000,signal});return{kind:'java',ok:true,files:javaFiles.length,output:result};}
-async function verifyJs(workspace,signal){const jsFiles=workspace.files.filter((file)=>/\.(?:js|mjs|cjs)$/i.test(file.path));if(!jsFiles.length)return null;for(const file of jsFiles)await runWorkspaceCommand({workspace,command:`node --check "${file.path}"`,timeoutMs:60000,signal});return{kind:'javascript',ok:true,files:jsFiles.length};}
+async function verifyJava(workspace,signal){const javaFiles=workspace.files.filter((file)=>/\.java$/i.test(file.path)&&!isSensitiveProjectPath(file.path));if(!javaFiles.length)return null;if(workspace.sandbox){const directory=await workspace.sandbox.runCommand({cmd:'mkdir',args:['-p','.prism-classes'],cwd:'/vercel/sandbox'});if(directory.exitCode!==0)throw new Error('Não foi possível preparar o diretório de compilação Java.');}else{await fs.mkdir(path.join(workspace.root,'.prism-classes'),{recursive:true});}const result=await runWorkspaceCommand({workspace,command:`javac -d .prism-classes ${javaFiles.map((file)=>`"${file.path}"`).join(' ')}`,timeoutMs:240000,signal});return{kind:'java',ok:true,files:javaFiles.length,output:result};}
+async function verifyJs(workspace,signal){const jsFiles=workspace.files.filter((file)=>/\.(?:js|mjs|cjs)$/i.test(file.path)&&!isSensitiveProjectPath(file.path));if(!jsFiles.length)return null;for(const file of jsFiles)await runWorkspaceCommand({workspace,command:`node --check "${file.path}"`,timeoutMs:60000,signal});return{kind:'javascript',ok:true,files:jsFiles.length};}
 
 export async function verifyWorkspace({workspace,command,signal}={}){
   if(command)return runWorkspaceCommand({workspace,command,timeoutMs:180000,signal});

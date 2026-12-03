@@ -74,10 +74,13 @@ test('web page fetching rejects private, reserved and non-routable addresses', (
     'fe80::1',
     '::ffff:192.168.1.1',
     '2001:db8::1',
+    '2001:1::1',
     '2002::1',
+    '3fff::1',
   ];
 
   for (const address of blocked) assert.equal(isPrivateAddress(address), true, address);
   assert.equal(isPrivateAddress('1.1.1.1'), false);
   assert.equal(isPrivateAddress('2606:4700:4700::1111'), false);
+  assert.equal(isPrivateAddress('2001:4860:4860::8888'), false);
 });

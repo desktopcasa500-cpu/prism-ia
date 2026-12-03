@@ -88,7 +88,7 @@ export function cleanPath(value, { allowRoot = false } = {}) {
     || raw.startsWith('/')
     || path.posix.isAbsolute(raw)
     || /^[a-zA-Z]:/.test(raw)
-    || raw.split('/').some((segment) => !segment || segment === '.' || segment === '..')
+    || raw.split('/').some((segment) => !segment || segment !== segment.trim() || segment === '.' || segment === '..')
   ) {
     throw Object.assign(new Error('Caminho de arquivo inválido.'), { code: 'INVALID_PROJECT_PATH' });
   }
@@ -289,6 +289,7 @@ export async function createAgentWorkspace({ projectId, userId } = {}) {
   const workspace = {
     root,
     sandbox: null,
+    sandboxPromise: null,
     projectId,
     userId,
     project: loaded.project,

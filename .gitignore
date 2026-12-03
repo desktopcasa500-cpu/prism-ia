@@ -1,0 +1,40 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Secrets and environment files
+.env
+.env.*
+!.env.example
+!backend/.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Build and deployment output
+/dist/
+/frontend/dist/
+/public/*
+!/public/prism-logo.svg
+.vercel/
+.turbo/
+coverage/
+
+# Runtime artifacts
+*.log
+*.pid
+*.seed
+*.tgz
+.DS_Store
+Thumbs.db
+.cache/
+tmp/
+temp/
+.prism-agent-*/
+.prism-build-*/
+prism-build-*/
+
+# Local credentials / certificates
+.npmrc
+*.pem
+*.key

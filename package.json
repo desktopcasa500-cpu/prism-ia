@@ -11,7 +11,9 @@
     "start": "npm run check && node backend/src/server.js",
     "migrate": "node backend/src/db/migrate.js",
     "check": "node scripts/check-backend.mjs",
-    "check:backend": "node scripts/check-backend.mjs"
+    "check:backend": "node scripts/check-backend.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "check:all": "npm run check && npm test && npm run build"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
@@ -33,7 +35,8 @@
     "stripe": "^22.6.1",
     "three": "^0.185.1",
     "vite": "^5.4.0",
-    "zod": "^3.25.76"
+    "zod": "^3.25.76",
+    "@vercel/sandbox": "^5.0.0"
   },
   "engines": {
     "node": "22.x"

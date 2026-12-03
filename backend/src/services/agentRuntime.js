@@ -53,7 +53,7 @@ async function createExecutionSandbox(files) {
 }
 
 function safeName(value,fallback='prism-project'){return String(value||fallback).replace(/[^a-z0-9._-]+/gi,'-').replace(/^-+|-+$/g,'')||fallback;}
-function cleanPath(value, { allowRoot = false } = {}) {
+export function cleanPath(value, { allowRoot = false } = {}) {
   const raw = String(value || '').trim().replace(/\\/g, '/');
   if (allowRoot && (!raw || raw === '.' || raw === './')) return '.';
   if (

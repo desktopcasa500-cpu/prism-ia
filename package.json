@@ -36,7 +36,8 @@
     "three": "^0.185.1",
     "vite": "^6.4.6",
     "zod": "^4.6.7",
-    "@vercel/sandbox": "^5.0.0"
+    "@vercel/sandbox": "^5.0.0",
+    "undici": "^8.12.4"
   },
   "engines": {
     "node": "24.x"

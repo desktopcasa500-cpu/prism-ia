@@ -48,6 +48,7 @@ test('only allowlisted executables and shell-free arguments are accepted', () =>
 test('child processes receive no API, database, signing or OAuth credentials', () => {
   const names = ['GROQ_API_KEY', 'SUPABASE_SERVICE_ROLE_KEY', 'PGPASSWORD', 'JWT_SECRET', 'GOOGLE_CLIENT_SECRET', 'VERCEL_TOKEN'];
   const previous = new Map(names.map((name) => [name, process.env[name]]));
+  const previousPath = process.env.PATH;
   try {
     names.forEach((name) => { process.env[name] = 'test-secret-value'; });
     process.env.PATH = '/usr/bin';
@@ -59,6 +60,8 @@ test('child processes receive no API, database, signing or OAuth credentials', (
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
   }
 });
 

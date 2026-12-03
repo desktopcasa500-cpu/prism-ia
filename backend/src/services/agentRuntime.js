@@ -76,7 +76,7 @@ export function validateCommand(command) {
   if (BLOCKED.some((pattern) => pattern.test(value))) {
     throw Object.assign(new Error('Comando bloqueado pela política de segurança.'), { code: 'COMMAND_BLOCKED' });
   }
-  const executableToken = value.match(/^["']?([^\\s"']+)["']?/)?.[1] || '';
+  const executableToken = value.match(/^["']?([^\s"']+)["']?/)?.[1] || '';
   if (/[\\/]/.test(executableToken)) {
     throw Object.assign(new Error('Executáveis por caminho absoluto ou relativo não são permitidos.'), { code: 'COMMAND_PATH_NOT_ALLOWED' });
   }

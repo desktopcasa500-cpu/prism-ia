@@ -21,8 +21,8 @@ function downloadSecretValue() {
 }
 const SAFE_EXECUTABLES = new Set(['node','nodejs','npm','npx','pnpm','yarn','bun','java','javac','jar','mvn','gradle','gradlew','python','python3','pip','pip3','ruby','go','rustc','cargo','tsc','eslint','prettier','git','zip','unzip']);
 const BLOCKED = [/rm\s+-rf/i,/rmdir\b/i,/del\s+\/s\b/i,/format\b/i,/mkfs\b/i,/shutdown\b/i,/reboot\b/i,/diskpart\b/i,/chmod\s+777\b/i,/curl\s+[^\s]+\s*\|\s*(sh|bash)\b/i,/wget\s+[^\s]+\s*\|\s*(sh|bash)\b/i];
-const SECRET_ENV = /(?:^|_)(?:API_KEY|SECRET|CLIENT_SECRET|AUTH_SECRET|WEBHOOK_SECRET|TOKEN|PASSWORD|PASSWD|PGPASSWORD|PRIVATE_KEY|ENCRYPTION_KEY|DATABASE(?:_URL)?|REDIS_URL|POSTGRES(?:_PRISMA)?_URL|CONNECTION_STRING|ACCESS_KEY|SERVICE_ROLE_KEY|ROLE_KEY|SIGNING_KEY|CREDENTIALS?)(?:$|_)/i;
-function executionEnv() {
+const SECRET_ENV = /(?:^|_)(?:API_KEY|SECRET|CLIENT_SECRET|AUTH_SECRET|WEBHOOK_SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ENCRYPTION_KEY|DATABASE(?:_URL)?|REDIS_URL|POSTGRES(?:_PRISMA)?_URL|CONNECTION_STRING|ACCESS_KEY|SERVICE_ROLE_KEY|ROLE_KEY|SIGNING_KEY|CREDENTIALS?)(?:$|_)|^PGPASSWORD$/i;
+export function executionEnv() {
   const env = { ...process.env };
   for (const name of Object.keys(env)) if (SECRET_ENV.test(name)) delete env[name];
   return env;

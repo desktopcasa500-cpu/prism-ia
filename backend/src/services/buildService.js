@@ -8,7 +8,21 @@ const ROOT = path.resolve(process.cwd());
 const PKG_BIN = path.join(ROOT, 'node_modules', '.bin', process.platform === 'win32' ? 'pkg.cmd' : 'pkg');
 const MAX_FILE_BYTES = 2_000_000;
 const MAX_FILES = 500;
+
 const MAX_TOTAL_BYTES = 100_000_000;
+
+function isSensitiveBuildPath(value) {
+  const relative = String(value || '').split('\\').join('/').toLowerCase();
+  const basename = relative.split('/').pop() || '';
+  if (['.env.example', '.env.sample', '.env.template'].includes(basename)) return false;
+  return basename === '.env'
+    || basename === '.envrc'
+    || (basename.startsWith('.env.') && !basename.endsWith('.example'))
+    || ['.npmrc', '.netrc', '.pypirc', 'id_rsa', 'id_ed25519'].includes(basename)
+    || ['.pem', '.key', '.p12', '.pfx', '.jks'].some((ext) => basename.endsWith(ext))
+    || relative.split('/').some((part) => ['.ssh', '.aws', '.gnupg'].includes(part))
+    || ['.docker/config.json', '.config/gcloud/application_default_credentials.json'].includes(relative);
+}
 const SECRET_ENV = /(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ENCRYPTION_KEY|DATABASE(?:_URL)?|REDIS_URL|POSTGRES(?:_PRISMA)?_URL|CONNECTION_STRING|ACCESS_KEY)(?:$|_)/i;
 function executionEnv() {
   const env = { ...process.env };
@@ -60,8 +74,11 @@ async function writeProject(root, files) {
   if (files.length > MAX_FILES) throw Object.assign(new Error('O projeto excede o limite de arquivos para compilação.'), { code: 'TOO_MANY_PROJECT_FILES' });
   let totalBytes = 0;
   for (const file of files) {
-    const relative = String(file.path || '').replace(/^[/\\]+/, '');
-    if (!relative || relative.includes('..')) throw Object.assign(new Error('Caminho de arquivo inválido.'), { code: 'INVALID_PROJECT_PATH' });
+    const relative = String(file.path || '').split('\\').join('/');
+    if (!relative || relative.startsWith('/') || /^[a-zA-Z]:/.test(relative) || relative.split('/').some((part) => !part || part === '.' || part === '..' || part !== part.trim()) || /[\u0000-\u001f\u007f]/.test(relative)) {
+      throw Object.assign(new Error('Caminho de arquivo inválido.'), { code: 'INVALID_PROJECT_PATH' });
+    }
+    if (isSensitiveBuildPath(relative)) continue;
     const content = String(file.content || '');
     const bytes = Buffer.byteLength(content, 'utf8');
     if (bytes > MAX_FILE_BYTES) throw Object.assign(new Error(`O arquivo ${relative} é grande demais para compilação.`), { code: 'PROJECT_FILE_TOO_LARGE' });
@@ -87,14 +104,14 @@ function javaMainClass(files) {
 }
 
 async function buildJar(root, files, outputPath, signal = null) {
-  const javaFiles = files.filter((file) => /\.java$/i.test(file.path));
+  const javaFiles = files.filter((file) => /\.java$/i.test(file.path) && !isSensitiveBuildPath(file.path));
   if (!javaFiles.length) throw Object.assign(new Error('Para criar um JAR, o projeto precisa conter arquivos .java.'), { code: 'JAVA_SOURCE_REQUIRED' });
 
   const javac = process.env.JAVAC_PATH || 'javac';
   const jar = process.env.JAR_PATH || 'jar';
   const classesDir = path.join(root, '.prism-classes');
   await fs.mkdir(classesDir, { recursive: true });
-  await run(javac, ['-d', classesDir, ...javaFiles.map((file) => file.path)], root, 240_000, signal);
+  await run(javac, ['-proc:none', '-d', classesDir, ...javaFiles.map((file) => file.path)], root, 240_000, signal);
 
   const mainClass = javaMainClass(javaFiles);
   const manifest = mainClass ? `Manifest-Version: 1.0\nMain-Class: ${mainClass}\n\n` : 'Manifest-Version: 1.0\n\n';
@@ -145,6 +162,12 @@ async function buildExe(root, files, outputPath, projectName, signal = null) {
 }
 
 export async function buildProject({ projectName, files, target, signal = null }) {
+  if (process.env.NODE_ENV === 'production' || process.env.VERCEL === '1') {
+    throw Object.assign(
+      new Error('Compilações Java/Windows ainda não estão habilitadas no servidor de produção. Use um executor isolado dedicado.'),
+      { code: 'ISOLATED_BUILD_REQUIRED', status: 503 },
+    );
+  }
   const buildId = crypto.randomUUID();
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `prism-build-${buildId}-`));
   try {

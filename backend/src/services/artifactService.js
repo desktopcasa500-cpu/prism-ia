@@ -43,7 +43,7 @@ async function collectFiles(root, current = root, out = [], state = { totalBytes
     else if (entry.isFile()) {
       const relative = path.relative(root, absolute).split(path.sep).join('/');
       if (isSensitiveArchivePath(relative)) continue;
-      if (!relative || relative.startsWith('/') || relative.split('/').some((part) => !part || part === '.' || part === '..' || part !== part.trim()) || /[\\u0000-\\u001f\\u007f]/.test(relative)) {
+      if (!relative || relative.startsWith('/') || relative.split('/').some((part) => !part || part === '.' || part === '..' || part !== part.trim()) || [...relative].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)) {
         throw Object.assign(new Error('Caminho de arquivo inválido no projeto.'), { code: 'INVALID_PROJECT_PATH' });
       }
       const stat = await fs.stat(absolute);

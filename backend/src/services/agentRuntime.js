@@ -32,11 +32,11 @@ function requiresSandboxRuntime() {
 }
 
 function sandboxNetworkPolicy() {
-  // User-controlled code receives no general network access. Package downloads
-  // are an explicit opt-in and remain limited to the public npm registry.
-  return process.env.PRISM_SANDBOX_NETWORK === 'packages'
-    ? { allow: { 'registry.npmjs.org': [] } }
-    : 'deny-all';
+  return 'deny-all';
+}
+
+function sandboxPackageNetworkPolicy() {
+  return { allow: { 'registry.npmjs.org': [] } };
 }
 
 async function createExecutionSandbox(files) {
@@ -255,10 +255,35 @@ async function buildJavaScriptWorkspace(workspace,signal){
   let packageJson={};
   try{packageJson=JSON.parse(String(packageFile.content||''));}catch(error){throw Object.assign(new Error('package.json inválido: '+error.message),{code:'PACKAGE_JSON_INVALID'});}
   if(!packageJson?.scripts?.build)return{ok:true,type:'verification',target:'js',details:await verifyWorkspace({workspace,signal})};
-  const hasNodeModules=await fs.access(path.join(workspace.root,'node_modules')).then(()=>true).catch(()=>false);
-  if(!hasNodeModules){
-    const installer=packageJson?.packageLockVersion||packageJson?.lockfileVersion?'npm ci --ignore-scripts --no-audit --no-fund':'npm install --ignore-scripts --no-audit --no-fund';
-    await runWorkspaceCommand({workspace,command:installer,timeoutMs:MAX_TIMEOUT,signal});
+  const hasNodeModules = workspace.sandbox
+    ? Boolean(workspace.sandboxHasNodeModules)
+    : await fs.access(path.join(workspace.root, 'node_modules')).then(() => true).catch(() => false);
+  const hasDependencies = Object.keys(packageJson.dependencies || {}).length
+    + Object.keys(packageJson.devDependencies || {}).length
+    + Object.keys(packageJson.optionalDependencies || {}).length > 0;
+  if (!hasNodeModules && hasDependencies) {
+    const hasLockfile = workspace.files.some((file) => ['package-lock.json', 'npm-shrinkwrap.json'].includes(file.path));
+    const installer = hasLockfile
+      ? 'npm ci --ignore-scripts --no-audit --no-fund'
+      : 'npm install --ignore-scripts --no-audit --no-fund';
+
+    if (workspace.sandbox) {
+      if (process.env.PRISM_SANDBOX_NETWORK !== 'packages') {
+        throw Object.assign(
+          new Error('Para instalar dependências neste build, habilite temporariamente PRISM_SANDBOX_NETWORK=packages. O restante da execução continuará sem acesso à rede.'),
+          { code: 'SANDBOX_PACKAGE_NETWORK_REQUIRED', status: 503 },
+        );
+      }
+      await workspace.sandbox.update({ networkPolicy: sandboxPackageNetworkPolicy() });
+      try {
+        await runWorkspaceCommand({ workspace, command: installer, timeoutMs: MAX_TIMEOUT, signal });
+        workspace.sandboxHasNodeModules = true;
+      } finally {
+        await workspace.sandbox.update({ networkPolicy: 'deny-all' }).catch(() => {});
+      }
+    } else {
+      await runWorkspaceCommand({ workspace, command: installer, timeoutMs: MAX_TIMEOUT, signal });
+    }
   }
   const build=await runWorkspaceCommand({workspace,command:'npm run build',timeoutMs:MAX_TIMEOUT,signal});
   const verification=await verifyWorkspace({workspace,signal});
@@ -280,7 +305,7 @@ const BASE_AGENT_TOOLS = [
 
 const EXECUTION_AGENT_TOOLS = [
   {modelName:'prism_exec',serverId:'prism-agent',serverName:'Prism Agent Runtime',toolName:'execute_command',kind:'native',description:'Executa um comando de desenvolvimento dentro de um worker isolado.',inputSchema:{type:'object',properties:{command:{type:'string'},cwd:{type:'string'},timeoutMs:{type:'integer'}},required:['command']}},
-  {modelName:'prism_build',serverId:'prism-agent',serverName:'Prism Agent Runtime',toolName:'build_project',kind:'native',description:'Compila, valida ou empacota o projeto em um ambiente isolado.',inputSchema:{type:'object',properties:{target:{type:'string',enum:['jar','js','win32-x64','zip']}},required:['target']}},
+  {modelName:'prism_build',serverId:'prism-agent',serverName:'Prism Agent Runtime',toolName:'build_project',kind:'native',description:'Compila, valida ou empacota o projeto; builds JavaScript executam em ambiente isolado.',inputSchema:{type:'object',properties:{target:{type:'string',enum:['jar','js','win32-x64','zip']}},required:['target']}},
   {modelName:'prism_verify',serverId:'prism-agent',serverName:'Prism Agent Runtime',toolName:'verify_project',kind:'native',description:'Executa verificações apropriadas ao projeto em um ambiente isolado.',inputSchema:{type:'object',properties:{command:{type:'string'}}}},
 ];
 
